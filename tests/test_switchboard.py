@@ -184,6 +184,8 @@ def test_attn_trace_rows_sum_to_one_and_sink_policy_beats_no_sink() -> None:
     assert by_policy["full KV cache"]["kl"] == 0.0
     assert by_policy["1 sink + last 20"]["kl"] < by_policy["last 20, no sink"]["kl"]
     assert by_policy["1 sink + last 12"]["kl"] < by_policy["last 12, no sink"]["kl"]
+    for run in t["runs"]:
+        assert not any(tok in {"<|im_end|>", "<|endoftext|>"} for tok in run["tokens"])
 
 
 def test_wall_ridge_and_trace_invariants() -> None:

@@ -111,19 +111,31 @@ def trace() -> Trace:
     )
     prompt_ids: list[int] = tok(chat, return_tensors="pt").input_ids[0].tolist()
     prompt_len = len(prompt_ids)
+    # Stop on end-of-turn so runs do not feed raw control tokens back into the cache.
+    stop = {
+        tok.eos_token_id,
+        tok.convert_tokens_to_ids("<|im_end|>"),
+        tok.convert_tokens_to_ids("<|endoftext|>"),
+    } - {None}
 
     def write(policy: Policy) -> list[int]:
         cache = DynamicCache()
         ids = torch.tensor([prompt_ids], device=dev)
         pos = torch.arange(prompt_len, device=dev)[None]
         out = model(ids, past_key_values=cache, position_ids=pos, use_cache=True)
-        written = [int(out.logits[0, -1].argmax())]
+        nxt = int(out.logits[0, -1].argmax())
+        if nxt in stop:
+            return []
+        written = [nxt]
         for step in range(NEW - 1):
             _evict(cache, policy.sinks, policy.window)
             x = torch.tensor([[written[-1]]], device=dev)
             p = torch.tensor([[prompt_len + step]], device=dev)
             out = model(x, past_key_values=cache, position_ids=p, use_cache=True)
-            written.append(int(out.logits[0, -1].argmax()))
+            nxt = int(out.logits[0, -1].argmax())
+            if nxt in stop:
+                break
+            written.append(nxt)
         return written
 
     def score_on(ref: list[int], policy: Policy) -> torch.Tensor:

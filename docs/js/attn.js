@@ -181,16 +181,16 @@ function pickRun(index) {
     button.setAttribute("aria-pressed", i === index);
   }
   $("a-text").replaceChildren(...written(run));
+  const refLen = state.trace.runs[0].tokens.length;
+  const tokWord = run.same === 1 ? "token" : "tokens";
   $("a-say").textContent =
     run.window === 0
       ? "Every prompt and generated token stays in the KV cache. Every other policy is compared with this text."
       : run.sinks === 0
-        ? `Drops token 0 once the cache passes ${run.window} entries. Matches the full cache for ${run.same} ${
-            run.same === 1 ? "token" : "tokens"
-          }, then breaks down.`
-        : `Keeps token 0 plus the last ${run.window} entries. Splits from the full cache after ${run.same} ${
-            run.same === 1 ? "token" : "tokens"
-          }, yet stays coherent.`;
+        ? run.tokens.length < refLen
+          ? `Drops token 0 once the cache passes ${run.window} entries. Splits from the full cache after ${run.same} ${tokWord} and stops at end-of-turn after ${run.tokens.length} tokens.`
+          : `Drops token 0 once the cache passes ${run.window} entries. Matches the full cache for ${run.same} ${tokWord}, then breaks down.`
+        : `Keeps token 0 plus the last ${run.window} entries. Splits from the full cache after ${run.same} ${tokWord}, yet stays coherent.`;
   paint();
 }
 
