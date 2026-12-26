@@ -31,14 +31,14 @@ function paint() {
 
   const node = $("a-plot");
   const { ctx, width, height } = canvas(node);
-  const pad = { l: 58, r: 16, t: 54, b: 18 };
+  const pad = { l: 54, r: 10, t: 50, b: 12 };
   const availW = width - pad.l - pad.r;
   const availH = height - pad.t - pad.b;
   const cell = Math.max(4, Math.min(availW / n, availH / n));
   const gridW = cell * n;
   const gridH = cell * n;
   const ox = pad.l + Math.floor((availW - gridW) / 2);
-  const oy = pad.t;
+  const oy = pad.t + Math.floor((availH - gridH) / 2);
   state.geom = { ox, oy, cell, n };
 
   const [ink, soft, faint, lost, sans] = [tone("ink"), tone("soft"), tone("faint"), tone("lost"), tone("sans")];
@@ -165,32 +165,57 @@ function paintLayerProfile() {
 }
 
 function written(run) {
-  return run.tokens.map((text, i) =>
-    Object.assign(document.createElement("span"), {
-      // Degenerate no-sink runs can repeat raw newlines, which would inflate #a-room into thousands of blank pixels.
-      textContent: partial(text)[0].replaceAll("\n", "↵"),
-      className: i < run.same ? "" : i === run.same ? "miss" : "after",
-    }),
-  );
+  return run.tokens.flatMap((text, i) => {
+    // Degenerate no-sink runs can repeat raw newlines, which would inflate #a-room into thousands of blank pixels.
+    const shown = partial(text)[0].replaceAll("\n", "↵");
+    if (i === run.same) {
+      // Keep any leading space outside the red outline so the box frames the differing token instead of the letter before it.
+      const trimmed = shown.trimStart();
+      const lead = shown.slice(0, shown.length - trimmed.length);
+      const miss = Object.assign(document.createElement("span"), {
+        textContent: trimmed || shown,
+        className: "miss",
+      });
+      return lead && trimmed ? [document.createTextNode(lead), miss] : [miss];
+    }
+    const isOnlyNl = /^↵+$/.test(shown);
+    return [
+      Object.assign(document.createElement("span"), {
+        textContent: shown,
+        className: i < run.same ? (isOnlyNl ? "nl" : "") : isOnlyNl ? "after nl" : "after",
+      }),
+    ];
+  });
 }
 
 function pickRun(index) {
   state.run = index;
   const run = state.trace.runs[index];
-  for (const [i, button] of document.querySelectorAll("#a-runs button").entries()) {
-    button.setAttribute("aria-pressed", i === index);
+  const rows = [...$("a-runs").rows];
+  for (const [i, tr] of rows.entries()) {
+    tr.classList.toggle("active", i === index);
+    tr.querySelector("button")?.setAttribute("aria-pressed", i === index);
   }
+  const collapsed = run.window > 0 && run.sinks === 0;
+  $("a-specimen").classList.toggle("collapsed", collapsed);
+  $("a-spec-title").textContent = `Model output · ${run.policy}`;
+  $("a-spec-badge").textContent =
+    run.window === 0
+      ? `Reference · ${run.tokens.length} tokens`
+      : collapsed
+        ? `Collapsed · KL ${run.kl.toFixed(2)}`
+        : `Coherent · KL ${run.kl.toFixed(2)}`;
   $("a-text").replaceChildren(...written(run));
   const refLen = state.trace.runs[0].tokens.length;
   const tokWord = run.same === 1 ? "token" : "tokens";
   $("a-say").textContent =
     run.window === 0
-      ? "Every prompt and generated token stays in the KV cache. Every other policy is compared with this text."
-      : run.sinks === 0
+      ? "Every prompt and generated token stays in the KV cache. Every other policy is compared against this text."
+      : collapsed
         ? run.tokens.length < refLen
-          ? `Drops token 0 once the cache passes ${run.window} entries. Splits from the full cache after ${run.same} ${tokWord} and stops at end-of-turn after ${run.tokens.length} tokens.`
-          : `Drops token 0 once the cache passes ${run.window} entries. Matches the full cache for ${run.same} ${tokWord}, then breaks down.`
-        : `Keeps token 0 plus the last ${run.window} entries. Splits from the full cache after ${run.same} ${tokWord}, yet stays coherent.`;
+          ? `Drops token 0 once the cache passes ${run.window} entries. Splits after ${run.same} ${tokWord} and stops early at ${run.tokens.length} tokens.`
+          : `Drops token 0 once the cache passes ${run.window} entries. Splits after ${run.same} ${tokWord} and degenerates into repetition.`
+        : `Keeps token 0 plus the last ${run.window} entries. Splits after ${run.same} ${tokWord}, yet stays fluent.`;
   paint();
 }
 
@@ -234,8 +259,14 @@ export async function initAttn() {
   const body = $("a-runs");
   for (const [i, run] of runs.entries()) {
     const tr = body.insertRow();
+    // Group each window size's sink vs no-sink pair with a stronger divider after the pair.
+    if (run.window === 0 || (run.sinks === 0 && i < runs.length - 1)) tr.className = "a-pair-end";
     const button = Object.assign(document.createElement("button"), { textContent: run.policy, className: "chip" });
-    button.addEventListener("click", () => pickRun(i));
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      pickRun(i);
+    });
+    tr.addEventListener("click", () => pickRun(i));
     tr.insertCell().append(button);
     tr.insertCell().textContent = run.window ? `${run.sinks + run.window}` : "all";
     tr.insertCell().textContent = `${(100 * run.agree).toFixed(1)}%`;
@@ -244,7 +275,7 @@ export async function initAttn() {
   }
   $("a-room").replaceChildren(
     ...runs.map((run) => {
-      const copy = Object.assign(document.createElement("div"), { className: "out q-out" });
+      const copy = Object.assign(document.createElement("div"), { className: "out a-out" });
       copy.append(...written(run));
       return copy;
     }),
@@ -263,6 +294,6 @@ export async function initAttn() {
   new ResizeObserver(() => paint()).observe(plot);
   onScheme(() => paint());
   document.fonts.ready.then(() => paint());
-  // Open on the sharpest contrast: dropping the sink at window 12 vs keeping it!
-  pickRun(Math.min(4, runs.length - 1));
+  // Open on "1 sink + last 12" so all four callouts (sink, evicted span, attention weights, split token) show on coherent prose.
+  pickRun(Math.min(3, runs.length - 1));
 }

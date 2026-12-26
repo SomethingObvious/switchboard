@@ -241,34 +241,44 @@
     <div class="row controls-row">
       <label class="f grow">Head<select id="a-head"></select></label>
     </div>
-    <canvas id="a-plot" height="420" role="img" aria-label="Lower-triangular causal attention weights with evicted KV columns marked"></canvas>
-    <div class="a-profile">
-      <p class="l-traj-head">Token-0 attention share across layers 1 to 28</p>
-      <canvas id="a-layers" height="72" role="img" aria-label="Token-0 attention share for each of the 28 layers"></canvas>
+    <div class="split attn-split">
+      <canvas id="a-plot" height="390" role="img" aria-label="Lower-triangular causal attention weights with evicted KV columns marked"></canvas>
+      <div class="side a-side">
+        <dl class="a-stats">
+          <div><dt>attention on token 0</dt><dd id="a-sink"></dd></div>
+          <div><dt>KV entries kept</dt><dd id="a-kept"></dd></div>
+          <div><dt>weight evicted on last row</dt><dd id="a-lost"></dd></div>
+        </dl>
+        <div class="a-profile">
+          <p class="l-traj-head">Token-0 share across 28 layers</p>
+          <canvas id="a-layers" height="84" role="img" aria-label="Token-0 attention share for each of the 28 layers"></canvas>
+        </div>
+      </div>
     </div>
-    <dl class="readout">
-      <div><dt>attention on token 0</dt><dd id="a-sink"></dd></div>
-      <div><dt>KV entries kept</dt><dd id="a-kept"></dd></div>
-      <div><dt>weight evicted on last row</dt><dd id="a-lost"></dd></div>
-    </dl>
-    <div class="table-wrap">
-      <table class="runs">
-        <thead><tr><th scope="col">KV cache policy</th><th scope="col">Entries kept</th><th scope="col">Picks full cache's next token</th><th scope="col">KL from full cache, nats</th><th scope="col">Tokens before it splits</th></tr></thead>
+    <div class="table-wrap a-table-wrap">
+      <table class="runs a-runs">
+        <thead><tr><th scope="col">KV cache policy</th><th scope="col">Entries kept</th><th scope="col">Matches full cache</th><th scope="col">KL, nats</th><th scope="col">Tokens before split</th></tr></thead>
         <tbody id="a-runs"></tbody>
       </table>
     </div>
-    <p class="q-say" id="a-say"></p>
-    <div class="out-box">
-      <div class="room" id="a-room" aria-hidden="true"></div>
-      <div class="out q-out" id="a-text" aria-live="polite"></div>
+    <div class="a-specimen" id="a-specimen">
+      <div class="a-spec-head">
+        <span class="a-spec-title" id="a-spec-title"></span>
+        <span class="a-spec-badge" id="a-spec-badge"></span>
+      </div>
+      <p class="a-say" id="a-say"></p>
+      <div class="out-box">
+        <div class="room" id="a-room" aria-hidden="true"></div>
+        <div class="out a-out" id="a-text" aria-live="polite"></div>
+      </div>
     </div>
     <ol class="callouts">
       <li><i class="k pick"></i><b>502</b> attention weight on an earlier token, stronger for a bigger share</li>
       <li><i class="k kept"></i><b>504</b> token 0, the attention sink</li>
-      <li><i class="k miss"></i><b>506</b> KV cache column evicted by the selected policy</li>
+      <li><i class="k evict"></i><b>506</b> KV cache column evicted by the selected policy</li>
       <li><i class="k miss"></i><b>508</b> the first token that differs from the full cache</li>
     </ol>
-    <figcaption><b>Figure 5.</b> Real causal attention maps from Qwen3-0.6B (top), and the same model writing Figure 1's prompt with sliding-window KV eviction (bottom).</figcaption>
+    <figcaption><b>Figure 5.</b> Real causal attention maps from Qwen3-0.6B (top), and the same model explaining why the sky is blue under sliding-window KV eviction (bottom).</figcaption>
   </figure>
 </section>
 
