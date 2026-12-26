@@ -167,7 +167,8 @@ function paintLayerProfile() {
 function written(run) {
   return run.tokens.map((text, i) =>
     Object.assign(document.createElement("span"), {
-      textContent: partial(text)[0],
+      // Degenerate no-sink runs can repeat raw newlines, which would inflate #a-room into thousands of blank pixels.
+      textContent: partial(text)[0].replaceAll("\n", "↵"),
       className: i < run.same ? "" : i === run.same ? "miss" : "after",
     }),
   );
