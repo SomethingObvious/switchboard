@@ -20,6 +20,7 @@ const CHOICES = 1024; // the tokens the graphs score in fp16, after a 4-bit pass
 const ENTRIES = 1024; // cache rows on the GPU, the most a prompt and its answer can fill
 // Passes on the GPU at once. A pick takes about 2 ms to reach the CPU, and with one pass at a time the GPU waits it out.
 const DEPTH = 2;
+const PREFILL_QUEUE = 4; // max queued prefill chunks so slow iGPUs never queue-flood while keeping GPUs busy
 const TRIAL = 24; // passes the head gets before it can be switched off for writing slower than alone
 const MOST = 96; // new tokens a live run writes
 
@@ -533,7 +534,7 @@ async function captured(bytes, externalData, rows, kin) {
     .filter((name) => name.startsWith("then_"))
     .map((name) => [fetches[name], feeds[name.slice(5)]]);
   if (!links.length) links.push([fetches.wants, feeds.input_ids]);
-  const s = { session, feeds, fetches, rows, device, links };
+  const s = { session, feeds, fetches, rows, device, links, pool: new Map() };
   const buffers = [...Object.values(feeds), ...Object.values(fetches)].map((t) => t.gpuBuffer);
   await pinned(buffers, () => feed(s, Array(rows).fill(0), 0));
   return s;
@@ -565,24 +566,47 @@ async function pinned(buffers, first) {
 
 /**
  * Starts GPU buffers on one trip back to the CPU, as the bytes of each. The copies in `links`, each a GPU buffer and
- * the one it is written over, go in the same trip.
+ * the one it is written over, go in the same trip. Staging buffers are pooled by byte size on the session.
  */
-function readBack({ device }, tensors, links = []) {
+function readBack(s, tensors, links = []) {
   const sizes = tensors.map((t) => t.gpuBuffer.size);
-  const staging = device.createBuffer({
-    size: sizes.reduce((a, b) => a + b),
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-  });
-  const encoder = device.createCommandEncoder();
-  const starts = sizes.map((_, i) => sizes.slice(0, i).reduce((a, b) => a + b, 0));
+  const starts = [];
+  let total = 0;
+  for (const size of sizes) {
+    starts.push(total);
+    total += size;
+  }
+  const staging =
+    s.pool?.get(total)?.pop() ??
+    s.device.createBuffer({ size: total, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const encoder = s.device.createCommandEncoder();
   for (const [i, t] of tensors.entries()) encoder.copyBufferToBuffer(t.gpuBuffer, 0, staging, starts[i], sizes[i]);
   for (const [from, to] of links) encoder.copyBufferToBuffer(from.gpuBuffer, 0, to.gpuBuffer, 0, from.gpuBuffer.size);
-  device.queue.submit([encoder.finish()]);
-  return staging.mapAsync(GPUMapMode.READ).then(() => {
-    const all = staging.getMappedRange().slice(0);
-    staging.destroy();
-    return sizes.map((size, i) => all.slice(starts[i], starts[i] + size));
-  });
+  s.device.queue.submit([encoder.finish()]);
+  return staging.mapAsync(GPUMapMode.READ).then(
+    () => {
+      try {
+        const mapped = staging.getMappedRange();
+        const out = sizes.map((size, i) => mapped.slice(starts[i], starts[i] + size));
+        staging.unmap();
+        if (s.pool) {
+          const bucket = s.pool.get(total) ?? [];
+          bucket.push(staging);
+          s.pool.set(total, bucket);
+        } else {
+          staging.destroy();
+        }
+        return out;
+      } catch (error) {
+        staging.destroy();
+        throw error;
+      }
+    },
+    (error) => {
+      staging.destroy();
+      throw error;
+    },
+  );
 }
 
 const since = (start) => (performance.now() - start) / 1000;
@@ -629,14 +653,23 @@ function place(s, ids, at, nexts = []) {
  * Starts the last pass's picks on their way back, where `wants` is the big model's pick after each
  * row and `guesses` the head's. The same trip leaves what the next pass reads in the input buffers.
  */
-function picks(s) {
-  const names = s.fetches.guesses ? ["wants", "guesses", "then_input_ids"] : ["wants"];
+function picks(s, withGuesses = true) {
+  const hasGuesses = Boolean(s.fetches.guesses);
+  const names = hasGuesses
+    ? withGuesses
+      ? ["wants", "guesses", "then_input_ids"]
+      : ["wants", "then_input_ids"]
+    : ["wants"];
   const ints = (bytes) => (bytes ? Array.from(new BigInt64Array(bytes, 0, s.rows), Number) : []);
   return readBack(
     s,
     names.map((name) => s.fetches[name]),
     s.links,
-  ).then(([wants, guesses, rows]) => ({ wants: ints(wants), guesses: ints(guesses), rows: ints(rows) }));
+  ).then((parts) => ({
+    wants: ints(parts[0]),
+    guesses: hasGuesses && withGuesses ? ints(parts[1]) : [],
+    rows: hasGuesses ? ints(parts[withGuesses ? 2 : 1]) : [],
+  }));
 }
 
 /** One pass over `ids` at position `at`, as `place` reads them, and its picks. */
@@ -658,7 +691,7 @@ async function queued(s, seat, each) {
     while (flying.length < DEPTH) {
       seat();
       await s.session.run(s.feeds, s.fetches);
-      flying.push(picks(s));
+      flying.push(picks(s, false));
     }
     more = each(await flying.shift());
   }
@@ -670,17 +703,33 @@ async function read(s, prompt) {
   const starts = [];
   for (let at = 0; at < prompt.length - s.rows; at += s.rows) starts.push(at);
   starts.push(prompt.length - s.rows);
-  let got;
   // Rows read twice are written over with the same values, as everything before them is the same.
-  for (const at of starts) {
+  // Intermediate chunks only fill the KV cache, so skipping their readback avoids per-chunk sync stalls.
+  const pending = [];
+  for (let k = 0; k < starts.length - 1; k++) {
+    const at = starts[k];
     const ids = prompt.slice(at, at + s.rows);
-    got = await feed(
+    place(
       s,
       ids,
       at,
       ids.map((_, i) => prompt[at + i + 1]),
     );
+    await s.session.run(s.feeds, s.fetches);
+    if (s.device.queue.onSubmittedWorkDone) {
+      pending.push(s.device.queue.onSubmittedWorkDone());
+      if (pending.length >= PREFILL_QUEUE) await pending.shift();
+    }
   }
+  const at = starts.at(-1);
+  const ids = prompt.slice(at, at + s.rows);
+  const got = await feed(
+    s,
+    ids,
+    at,
+    ids.map((_, i) => prompt[at + i + 1]),
+  );
+  await Promise.all(pending);
   return got;
 }
 
@@ -725,7 +774,11 @@ async function guessed(prompt, most, pace = 0, each = () => {}) {
       }
       wrote(guesses, kept, got.wants[kept]);
       guesses = next;
-      behind = passes.length > TRIAL && secondsIn(passes) > pace * (seq.length - prompt.length - 1);
+      const written = seq.length - prompt.length - 1;
+      const spent = secondsIn(passes);
+      // Bail early once behind by >3.5 token-equivalents (cuts slow-iGPU waste without tripping on noisy starts).
+      behind =
+        (passes.length > TRIAL && spent > pace * written) || (passes.length > 6 && spent > pace * (written + 3.5));
       return more() && !(pace && behind);
     },
   );
@@ -734,14 +787,10 @@ async function guessed(prompt, most, pace = 0, each = () => {}) {
   // without it, so turning it back on would need those rows filled in first.
   let at = seq.length - 1;
   place(state.big, [seq.at(-1)], at);
-  await queued(
-    state.big,
-    () => seat(state.big, at++),
-    ({ wants }) => {
-      wrote([], 0, wants[0]);
-      return more();
-    },
-  );
+  await queued(state.big, state.big.links.length > 1 ? () => {} : () => seat(state.big, at++), ({ wants }) => {
+    wrote([], 0, wants[0]);
+    return more();
+  });
   return passes;
 }
 
@@ -754,17 +803,13 @@ async function alone(prompt, n, each = () => {}) {
   if (!more()) return { tokens, times };
   let at = prompt.length;
   let start = performance.now();
-  await queued(
-    state.big,
-    () => seat(state.big, at++),
-    ({ wants }) => {
-      tokens.push(wants[0]);
-      times.push(since(start));
-      start = performance.now();
-      each(times);
-      return more();
-    },
-  );
+  await queued(state.big, state.big.links.length > 1 ? () => {} : () => seat(state.big, at++), ({ wants }) => {
+    tokens.push(wants[0]);
+    times.push(since(start));
+    start = performance.now();
+    each(times);
+    return more();
+  });
   return { tokens, times };
 }
 
@@ -816,10 +861,11 @@ async function run() {
     // What is on the figure stays there, dimmed, until the new run is ready to play in a box of its own size.
     state.raceId++;
     $("figure-1").classList.add("stale");
-    // The first passes of each shape compile shaders, so both ways get a few before the clock counts.
+    // The first passes of each shape compile shaders and wake GPU clocks; a full prompt length is not needed.
     status("Warming up...", 1);
-    await guessed(prompt, 8);
-    await alone(prompt, 3);
+    const warm = Array.from({ length: GUESSES + 1 }, (_, i) => prompt[i] ?? 0);
+    await guessed(warm, 8);
+    await alone(warm, 3);
     // Alone goes first, so the guessed run knows the pace it has to beat. A last pass that keeps its guesses writes
     // that many tokens more than asked for, which alone writes too.
     const solo = await alone(prompt, Math.min(MOST, room) + GUESSES, (done) =>

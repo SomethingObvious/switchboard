@@ -15,23 +15,39 @@ export async function runtime() {
 /** Reads a response into one buffer. A single 1.5 GB Blob can fail to read back in Chrome, so this avoids Blobs. */
 async function read(response, progress) {
   const total = Number(response.headers.get("content-length")) || 0;
+  const known = Number.isSafeInteger(total) && total > 0 && !response.headers.get("content-encoding");
   const reader = response.body.getReader();
+  let bytes = null;
+  if (known) {
+    try {
+      bytes = new Uint8Array(total);
+    } catch {}
+  }
   const parts = [];
   let loaded = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    parts.push(value);
+    if (bytes && loaded + value.length <= bytes.length) {
+      bytes.set(value, loaded);
+    } else {
+      if (bytes) {
+        parts.push(bytes.subarray(0, loaded));
+        bytes = null;
+      }
+      parts.push(value);
+    }
     loaded += value.length;
     progress(loaded, total);
   }
-  const bytes = new Uint8Array(loaded);
+  if (bytes) return loaded === bytes.length ? bytes : bytes.slice(0, loaded);
+  const out = new Uint8Array(loaded);
   let at = 0;
   for (const part of parts.splice(0)) {
-    bytes.set(part, at);
+    out.set(part, at);
     at += part.length;
   }
-  return bytes;
+  return out;
 }
 
 /** Fetches a file through the Cache API so the weights download once. The cache is a bonus and never an error. */
