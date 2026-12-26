@@ -1,6 +1,7 @@
 import { $, calm, json, sleep } from "./dom.js";
 import { scan } from "./scan.js";
 import { LIBRARY, partial, pieces } from "./tokens.js";
+import { gpuLabel } from "./wall.js";
 import { cached, runtime } from "./weights.js";
 
 // The same 4-bit export as onnx-community/Qwen3-1.7B-ONNX with its weights in a separate data file. The single
@@ -29,6 +30,9 @@ const state = {
   pass: null,
   busy: false,
   replaying: false,
+  paused: false,
+  trace: null,
+  passIndex: -1,
   raceId: 0,
   plays: 0,
 };
@@ -52,6 +56,7 @@ function status(message, progress) {
 function setBusy(busy) {
   state.busy = busy;
   $("d-run").disabled = $("d-replay").disabled = busy;
+  $("d-pause").disabled = $("d-prev").disabled = $("d-next").disabled = busy;
   for (const chip of $("d-tries").children) chip.disabled = busy;
 }
 
@@ -59,6 +64,7 @@ function setReplaying(replaying) {
   state.replaying = replaying;
   // A replay that a live run cut short ends later, and it must not hand the button back mid-run.
   $("d-replay").disabled = replaying || state.busy;
+  $("d-pause").textContent = replaying && !state.paused ? "Pause" : "Replay";
 }
 
 const tokensIn = (steps) => steps.reduce((sum, s) => sum + s.kept + 1, 0);
@@ -202,8 +208,8 @@ function issue(trace) {
 function dateline({ prompt, timing, headline }) {
   const at = dayOf(headline?.day);
   let [kicker, when, title, link] = ["A saved run", "", prompt, null];
-  if (timing.device === "this GPU") {
-    [kicker, when] = ["Your prompt", "This GPU, just now"];
+  if (timing.live) {
+    [kicker, when] = ["Your prompt", `${timing.device}, just now`];
   } else if (headline && at) {
     // A visit before the day's run has started still shows yesterday's, which must not call itself today's.
     const fresh = toronto(at) === toronto(new Date());
@@ -219,14 +225,127 @@ function dateline({ prompt, timing, headline }) {
   $("d-dateline").hidden = false;
 }
 
+function buildPassStrip(trace) {
+  const strip = $("d-passes");
+  const maxCols = Math.max(1, trace.depth + 1);
+  strip.replaceChildren(
+    ...trace.steps.map((step, i) => {
+      const btn = Object.assign(document.createElement("button"), {
+        type: "button",
+        className: "pass-col",
+        title: `Pass ${i + 1}: kept ${step.kept} of ${step.drafted.length} (${(step.seconds * 1000).toFixed(0)} ms)`,
+      });
+      btn.setAttribute("aria-label", btn.title);
+      btn.style.setProperty("--max", maxCols);
+      const missed = step.kept < step.drafted.length;
+      if (missed) btn.append(Object.assign(document.createElement("i"), { className: "p-miss" }));
+      for (let k = 0; k < step.kept; k++) {
+        btn.append(Object.assign(document.createElement("i"), { className: "p-kept" }));
+      }
+      btn.append(Object.assign(document.createElement("i"), { className: "p-own" }));
+      btn.addEventListener("click", () => inspectPass(i));
+      return btn;
+    }),
+  );
+  $("d-passes-wrap").hidden = false;
+  $("d-pass-info").textContent = "";
+}
+
+function markPass(index) {
+  state.passIndex = index;
+  const cols = [...$("d-passes").children];
+  for (const [i, col] of cols.entries()) {
+    col.classList.toggle("done", i <= index);
+    if (i === index) col.setAttribute("aria-current", "true");
+    else col.removeAttribute("aria-current");
+  }
+  const trace = state.trace;
+  if (!trace || index < 0 || index >= trace.steps.length) return;
+  const step = trace.steps[index];
+  const ms = (step.seconds * 1000).toFixed(0);
+  const missTok = step.kept < step.drafted.length ? partial(step.drafted[step.kept])[0].trim() || "space" : null;
+  const ownTok = partial(step.target)[0].trim() || "space";
+  const detail = !step.drafted.length
+    ? `read prompt · wrote "${ownTok}"`
+    : missTok
+      ? `kept ${step.kept} of ${step.drafted.length} · missed "${missTok}" → "${ownTok}"`
+      : `kept all ${step.kept} · wrote "${ownTok}"`;
+  $("d-pass-info").textContent = `Pass ${index + 1} of ${trace.steps.length} · ${detail} · ${ms} ms`;
+}
+
+/** Freezes Figure 1 at pass `index`, showing its exact kept/rejected guesses and race position on the clock. */
+function inspectPass(index) {
+  const trace = state.trace;
+  if (!trace || state.busy) return;
+  const clamped = Math.max(0, Math.min(trace.steps.length - 1, index));
+  // Stop any live animation cleanly without wiping the trace.
+  state.paused = true;
+  state.raceId++;
+  state.plays++;
+  setReplaying(false);
+
+  const steps = trace.steps;
+  const text = state.text;
+  const first = tokensIn(steps.slice(0, clamped));
+  const step = steps[clamped];
+  const pastEnd = first + step.kept + 1;
+  // Re-style every token in the main layer: 0..first-1 settled, first..first+kept-1 kept, rest hidden.
+  // When pass `clamped` has a rejected guess, keep `own` hidden so `#d-miss` shows the red-struck miss cleanly
+  // in that exact slot (the pass bar right below names both the missed guess and the big model's replacement).
+  const hasMiss = step.kept < step.drafted.length;
+  let cursor = 0;
+  for (let p = 0; p < steps.length; p++) {
+    const s = steps[p];
+    for (let k = 0; k < s.kept; k++) {
+      const node = text[cursor++];
+      node.className = p < clamped ? "" : p === clamped ? "kept" : "wait";
+    }
+    const own = text[cursor++];
+    own.className = p < clamped || (p === clamped && !hasMiss) ? "own" : "wait own";
+  }
+  // Overlay the rejected guesses for pass `clamped`, if any.
+  if (step.kept < step.drafted.length) {
+    const before = text.slice(0, first + step.kept).map((node) => {
+      const copy = node.cloneNode(true);
+      copy.className = node.classList.contains("own") ? "wait own" : "wait";
+      return copy;
+    });
+    const turned = step.drafted.slice(step.kept).map((t, j) => piece(t, j === 0 ? "miss" : "guess gone"));
+    $("d-miss").replaceChildren(...before, ...turned);
+  } else {
+    $("d-miss").replaceChildren();
+  }
+
+  // Update race lanes and alone text to the exact timestamp at the end of pass `clamped`.
+  const done = steps.slice(0, clamped + 1);
+  const specSec = secondsIn(done);
+  const totalTok = tokensIn(steps);
+  const aloneMarks = clock(
+    trace.timing.alone,
+    trace.timing.alone.map(() => 1),
+  );
+  const aloneAtNow = aloneMarks.findLast(([t]) => t <= specSec)?.[1] ?? 0;
+  const aloneTotalSec = aloneMarks.at(-1)?.[0] ?? 0;
+  lane("spec", pastEnd, totalTok, specSec);
+  lane("alone", aloneAtNow, totalTok, Math.min(specSec, aloneTotalSec));
+  for (const [i, span] of [...$("race-alone-t").children].entries()) span.classList.toggle("on", i < aloneAtNow);
+  $("race-note").classList.add("on");
+
+  const aloneToHere = trace.timing.alone.slice(0, pastEnd).reduce((a, b) => a + b, 0);
+  showStats(done, specSec, aloneToHere);
+  markPass(clamped);
+}
+
 /**
  * Lays out everything a run will fill before any of it shows, so the figure is its final size from the first token.
  * Returns how many times real speed the run plays at.
  */
 function stage(trace) {
+  state.trace = trace;
   const { steps, timing } = trace;
   dateline(trace);
   reserve(steps);
+  buildPassStrip(trace);
   // The whole answer is laid out now and each token only shown once it is written, so the box is its final size
   // and no word is seen to move when the rest of it arrives.
   state.text = steps.flatMap((s) => [
@@ -268,7 +387,7 @@ function piece(text, className) {
  * token lands. `text` is the answer's tokens as laid out, and `first` is where the pass starts in
  * them.
  */
-async function playStep({ drafted, kept }, text, first, pace) {
+async function playStep({ drafted, kept }, text, first, pace, over = () => false) {
   // The guesses that will be kept are the answer's own tokens, shown where they already are. The
   // rest go in a layer over the text, after unseen copies of all that comes before them. That puts
   // them where they would have been written and lets them go without anything else moving.
@@ -281,14 +400,17 @@ async function playStep({ drafted, kept }, text, first, pace) {
   $("d-miss").replaceChildren(...before, ...turned);
   const guesses = [...text.slice(first, first + kept), ...turned];
   for (const node of guesses) {
+    if (over()) return;
     node.className = "guess";
     if (pace) await sleep(pace * 0.15);
   }
   if (pace) await sleep(pace * 0.6);
+  if (over()) return;
   guesses.forEach((node, j) => {
     node.className = j < kept ? "kept" : j === kept ? "miss" : "guess gone";
   });
   if (pace) await sleep(pace);
+  if (over()) return;
   // A playback started since this pass began has laid the layer out again for itself.
   if (state.text === text) $("d-miss").replaceChildren();
   for (const node of guesses.slice(0, kept)) node.className = "";
@@ -312,12 +434,26 @@ async function loadModels() {
     [`${HEAD}/big.onnx`, WEIGHTS, `${HEAD}/pass.onnx`, `${HEAD}/head.onnx.data`].map(file),
   );
   // The graphs score the vocabulary with a 4-bit copy of the embedding table, which is the first thing in the
-  // weights. Making it here takes a few seconds and saves a 175 MB download.
-  const table = new Uint16Array(weights.buffer, weights.byteOffset, VOCABULARY * WIDTH);
-  const rough = await scan(table, WIDTH, (done) => {
-    status("Making the 4-bit copy of the vocabulary...", done);
-    return sleep(0);
-  });
+  // weights. Making it here saves a 175 MB download, and caching the bytes skips the loop on later visits.
+  const scanKey = `https://switchboard.local/scan/${TARGET_REVISION}/scan.data`;
+  const cache = await caches.open("switchboard-routes").catch(() => null);
+  let rough;
+  const hit = await cache?.match(scanKey).catch(() => null);
+  if (hit) {
+    try {
+      rough = new Uint8Array(await hit.arrayBuffer());
+    } catch {
+      await cache?.delete(scanKey);
+    }
+  }
+  if (!rough) {
+    const table = new Uint16Array(weights.buffer, weights.byteOffset, VOCABULARY * WIDTH);
+    rough = await scan(table, WIDTH, (done) => {
+      status("Making the 4-bit copy of the vocabulary (cached after the first run)...", done);
+      return sleep(0);
+    });
+    cache?.put(scanKey, new Response(rough)).catch(() => {});
+  }
   status("Loading the model onto the GPU...", 1);
   const files = [
     { path: "model_q4f16.onnx_data", data: weights },
@@ -659,6 +795,7 @@ async function run() {
     status("This browser has no WebGPU, so here is a recorded run. Desktop Chrome, Edge and Safari 26 have it.");
     return replay(true);
   }
+  const deviceName = gpuLabel(adapter);
   state.replaying = false;
   setBusy(true);
   const depth = GUESSES;
@@ -686,11 +823,11 @@ async function run() {
     // Alone goes first, so the guessed run knows the pace it has to beat. A last pass that keeps its guesses writes
     // that many tokens more than asked for, which alone writes too.
     const solo = await alone(prompt, Math.min(MOST, room) + GUESSES, (done) =>
-      status(`Writing alone on this GPU, ${done.length} tokens so far...`),
+      status(`Writing alone on ${deviceName}, ${done.length} tokens so far...`),
     );
     const pace = solo.times.reduce((a, b) => a + b) / (solo.times.length - 1);
     const passes = await guessed(prompt, Math.min(MOST, room), pace, (done) =>
-      status(`Writing the same answer with guesses, ${tokensIn(done)} tokens so far...`),
+      status(`Writing the same answer with guesses on ${deviceName}, ${tokensIn(done)} tokens so far...`),
     );
     const ours = passes.flatMap((pass) => [...pass.guesses.slice(0, pass.kept), pass.own]);
     solo.times.length = Math.min(solo.times.length, ours.length);
@@ -708,13 +845,13 @@ async function run() {
       written.push(...added);
       return step;
     });
-    const timing = { alone: solo.times, same: same === ours.length, device: "this GPU" };
+    const timing = { alone: solo.times, same: same === ours.length, device: deviceName, live: true };
     trace = { draft: "EAGLE-3 head", target: "Qwen/Qwen3-1.7B", prompt: text, depth, steps, timing };
     if (timing.same) {
       const total = (times) => times.reduce((a, b) => a + b, 0).toFixed(2);
       const off = passes.findIndex((pass, i) => i && !pass.guesses.length);
       said =
-        `Written on this GPU just now. The same ${ours.length} tokens took ${secondsIn(steps).toFixed(2)} s with ` +
+        `Written on ${deviceName} just now. The same ${ours.length} tokens took ${secondsIn(steps).toFixed(2)} s with ` +
         `the head guessing ${depth} tokens a pass and ${total(solo.times)} s alone, both after reading the prompt.` +
         (off < 0 ? "" : ` Its guesses cost more time than they saved, so it was switched off after ${off - 1} passes.`);
     } else {
@@ -758,6 +895,7 @@ async function replay(keepStatus = false) {
 
 /** Plays each pass in its own measured slot while the alone lane writes on the same clock. */
 async function play(trace, said) {
+  state.paused = false;
   setReplaying(true);
   state.started = true;
   const id = ++state.plays;
@@ -777,9 +915,11 @@ async function play(trace, said) {
       if (over()) return;
       const wait = (1000 * at) / speed - (performance.now() - started);
       if (!calm && wait > 0) await sleep(wait);
+      if (over()) return;
+      markPass(i);
       // playStep spends 1.6 paces on a pass and 0.15 more on each guess.
       const pace = calm ? 0 : (1000 * step.seconds) / speed / (1.6 + 0.15 * step.drafted.length);
-      await playStep(step, text, tokensIn(trace.steps.slice(0, i)), pace);
+      await playStep(step, text, tokensIn(trace.steps.slice(0, i)), pace, over);
       if (over()) return;
       at += step.seconds;
       const done = trace.steps.slice(0, i + 1);
@@ -796,6 +936,26 @@ async function play(trace, said) {
 export function initDraft() {
   $("d-run").addEventListener("click", run);
   $("d-replay").addEventListener("click", () => replay());
+  $("d-pause").addEventListener("click", () => {
+    if (state.replaying) inspectPass(Math.max(0, state.passIndex));
+    else if (state.trace) play(state.trace, null);
+  });
+  $("d-prev").addEventListener("click", () => {
+    if (state.trace) inspectPass((state.passIndex <= 0 ? state.trace.steps.length : state.passIndex) - 1);
+  });
+  $("d-next").addEventListener("click", () => {
+    if (state.trace) inspectPass((state.passIndex + 1) % state.trace.steps.length);
+  });
+  $("d-passes").addEventListener("keydown", (event) => {
+    if (!state.trace) return;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      inspectPass(state.passIndex - 1);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      inspectPass(state.passIndex + 1);
+    }
+  });
   for (const chip of $("d-tries").children) {
     chip.addEventListener("click", () => {
       $("d-prompt").value = chip.dataset.prompt;

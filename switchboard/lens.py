@@ -15,11 +15,17 @@ PROMPTS = (
 TOP = 5
 
 
+class Track(TypedDict):
+    token: str
+    probs: list[float]  # exact softmax probability across every layer at the last prompt position
+
+
 class Run(TypedDict):
     text: str
     tokens: list[str]
     # For each layer and position, the TOP likeliest next tokens as [text, probability] pairs.
     layers: list[list[list[tuple[str, float]]]]
+    tracks: list[Track]
 
 
 class Trace(TypedDict):
@@ -50,8 +56,10 @@ def trace() -> Trace:
             ids = tok(text, return_tensors="pt").input_ids
             model(ids)
             layers = []
+            last_probs: list[torch.Tensor] = []
             for h in seen:
                 probs = model.lm_head(model.model.norm(h))[0].softmax(-1)
+                last_probs.append(probs[-1])
                 top = probs.topk(TOP, -1)
                 layers.append(
                     [
@@ -59,6 +67,23 @@ def trace() -> Trace:
                         for row_ids, row_p in zip(top.indices.tolist(), top.values.tolist(), strict=True)
                     ]
                 )
-            runs.append({"text": text, "tokens": pieces(tok, ids[0].tolist()), "layers": layers})
-            print(text, "->", [layer[-1][0] for layer in layers[-4:]])
+            # Track the final winner and the last two distinct earlier top-1 tokens (e.g. 犬 before ch).
+            stacked = torch.stack(last_probs, dim=0)  # [layers, vocab]
+            top_ids = stacked.argmax(dim=-1).tolist()
+            winner = int(top_ids[-1])
+            rivals: list[int] = []
+            for tid in reversed(top_ids[:-1]):
+                if tid != winner and tid not in rivals:
+                    rivals.append(int(tid))
+                    if len(rivals) == 2:
+                        break
+            tracks: list[Track] = [
+                {
+                    "token": pieces(tok, [tid])[0],
+                    "probs": [round(float(p), 4) for p in stacked[:, tid].tolist()],
+                }
+                for tid in [winner, *rivals]
+            ]
+            runs.append({"text": text, "tokens": pieces(tok, ids[0].tolist()), "layers": layers, "tracks": tracks})
+            print(text, "->", [(t["token"], max(t["probs"])) for t in tracks])
     return {"model": MODEL, "runs": runs}

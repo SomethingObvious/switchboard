@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>switchboard</title>
-<meta name="description" content="Four live figures of LLM inference, drawn from real runs of small public models. Speculative decoding raced on a clock, mixture-of-experts routing, weight rounding and the logit lens.">
+<meta name="description" content="Six live figures of LLM inference, drawn from real runs of small public models. Speculative decoding raced on a clock, mixture-of-experts routing, weight rounding, the logit lens, attention sinks, and the memory-bandwidth wall.">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#fdfdfb" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#131312" media="(prefers-color-scheme: dark)">
 <meta property="og:title" content="switchboard">
-<meta property="og:description" content="Speculative decoding raced on a clock, mixture-of-experts routing, weight rounding and the logit lens, drawn from real runs of small public models.">
+<meta property="og:description" content="Six live figures of LLM inference from real runs of small public models: speculative decoding, MoE routing, weight rounding, the logit lens, attention sinks, and the memory-bandwidth wall.">
 <meta property="og:image" content="https://somethingobvious.github.io/switchboard/og.png?2">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23fdfdfb'/%3E%3Crect x='5' y='9' width='10' height='14' fill='none' stroke='%23121212' stroke-width='2.5'/%3E%3Crect x='17' y='9' width='10' height='14' fill='none' stroke='%23c4161c' stroke-width='2.5' stroke-dasharray='3 2'/%3E%3C/svg%3E">
@@ -39,7 +39,7 @@
 <a class="skip" href="#figure-1">Skip to Figure 1</a>
 <header class="running">
   <b>switchboard</b>
-  <nav aria-label="Figures"><a href="#draft"><span class="num">1</span>Guessing</a><a href="#route"><span class="num">2</span>Routing</a><a href="#quant"><span class="num">3</span>Rounding</a><a href="#lens"><span class="num">4</span>Lens</a></nav>
+  <nav aria-label="Figures"><a href="#draft"><span class="num">1</span>Guessing</a><a href="#route"><span class="num">2</span>Routing</a><a href="#quant"><span class="num">3</span>Rounding</a><a href="#lens"><span class="num">4</span>Lens</a><a href="#attn"><span class="num">5</span>Attention</a><a href="#wall"><span class="num">6</span>Wall</a></nav>
   <span><time id="issued"></time></span>
 </header>
 
@@ -70,6 +70,17 @@
         <div class="room" id="d-room" aria-hidden="true"></div>
         <div class="out" id="d-out" role="group" aria-label="Generated text, marked by what happened to each token"></div>
         <div class="out over" id="d-miss" aria-hidden="true"></div>
+      </div>
+      <div class="passes-wrap" id="d-passes-wrap" hidden>
+        <div class="passes-head">
+          <span class="passes-info" id="d-pass-info"></span>
+          <div class="passes-btns">
+            <button id="d-prev" class="mini" type="button" aria-label="Previous pass">Prev</button>
+            <button id="d-pause" class="mini" type="button">Pause</button>
+            <button id="d-next" class="mini" type="button" aria-label="Next pass">Next</button>
+          </div>
+        </div>
+        <div class="passes" id="d-passes" role="group" tabindex="0" aria-label="Pass timeline. Click a pass or use Left and Right arrow keys to inspect its guesses."></div>
       </div>
       <div class="race" id="race">
         <div class="alone" id="race-alone-box" aria-hidden="true">
@@ -159,7 +170,7 @@
   <figure id="figure-3" class="fig">
     <div class="row controls-row">
       <label class="f grow">Row<select id="q-row"></select></label>
-      <label class="f">Format<select id="q-format"><option>int8</option><option>fp8 e4m3</option><option selected>int4</option><option>int3</option><option>int2</option></select></label>
+      <label class="f">Format<select id="q-format"><option>bf16</option><option>int8</option><option>fp8 e4m3</option><option selected>int4</option><option>int3</option><option>int2</option></select></label>
       <label class="f">Group<select id="q-group"><option value="32">32 weights</option><option value="64">64 weights</option><option value="128" selected>128 weights</option><option value="row">Whole row</option></select></label>
     </div>
     <canvas id="q-plot" height="320" role="img" aria-label="One row's weights before and after rounding"></canvas>
@@ -204,6 +215,11 @@
       <div class="side" aria-live="polite">
         <p id="l-where"></p>
         <ol class="l-top" id="l-top"></ol>
+        <div class="l-traj">
+          <p class="l-traj-head">Last token across all 28 layers</p>
+          <canvas id="l-chart" height="140" role="img" aria-label="Probability of competing tokens across all 28 layers"></canvas>
+          <ul class="l-legend" id="l-legend"></ul>
+        </div>
       </div>
     </div>
     <ol class="callouts">
@@ -211,6 +227,80 @@
       <li><i class="k ring-box"></i><b>404</b> the cell shown on the right</li>
     </ol>
     <figcaption><b>Figure 4.</b> The logit lens on Qwen3-0.6B, layers down and prompt tokens across. The bottom row is what the model actually predicts.</figcaption>
+  </figure>
+</section>
+
+<section class="part" id="attn" aria-labelledby="attn-head">
+  <div class="text">
+    <h2 id="attn-head">Attention Sinks and the KV Cache</h2>
+    <p>Each token in a causal transformer can attend to every token before it, and those past keys and values sit in the KV cache. Because softmax forces every row's weights to add up to one, heads that have nothing useful to pull from the recent context dump their spare mass onto the first token.</p>
+    <p class="side-note" id="a-gqa"></p>
+    <p class="side-note">Dropping old KV entries saves memory on long prompts, yet dropping token 0 removes that dump and breaks the output within a few tokens. Keeping token 0 alongside a small sliding window (the StreamingLLM trick) keeps the text fluent.</p>
+  </div>
+  <figure id="figure-5" class="fig">
+    <div class="row controls-row">
+      <label class="f grow">Head<select id="a-head"></select></label>
+    </div>
+    <canvas id="a-plot" height="420" role="img" aria-label="Lower-triangular causal attention weights with evicted KV columns marked"></canvas>
+    <div class="a-profile">
+      <p class="l-traj-head">Token-0 attention share across layers 1 to 28</p>
+      <canvas id="a-layers" height="72" role="img" aria-label="Token-0 attention share for each of the 28 layers"></canvas>
+    </div>
+    <dl class="readout">
+      <div><dt>attention on token 0</dt><dd id="a-sink"></dd></div>
+      <div><dt>KV entries kept</dt><dd id="a-kept"></dd></div>
+      <div><dt>weight evicted on last row</dt><dd id="a-lost"></dd></div>
+    </dl>
+    <div class="table-wrap">
+      <table class="runs">
+        <thead><tr><th scope="col">KV cache policy</th><th scope="col">Entries kept</th><th scope="col">Picks full cache's next token</th><th scope="col">KL from full cache, nats</th><th scope="col">Tokens before it splits</th></tr></thead>
+        <tbody id="a-runs"></tbody>
+      </table>
+    </div>
+    <p class="q-say" id="a-say"></p>
+    <div class="out-box">
+      <div class="room" id="a-room" aria-hidden="true"></div>
+      <div class="out q-out" id="a-text" aria-live="polite"></div>
+    </div>
+    <ol class="callouts">
+      <li><i class="k pick"></i><b>502</b> attention weight on an earlier token, stronger for a bigger share</li>
+      <li><i class="k kept"></i><b>504</b> token 0, the attention sink</li>
+      <li><i class="k miss"></i><b>506</b> KV cache column evicted by the selected policy</li>
+      <li><i class="k miss"></i><b>508</b> the first token that differs from the full cache</li>
+    </ol>
+    <figcaption><b>Figure 5.</b> Real causal attention maps from Qwen3-0.6B (top), and the same model writing Figure 1's prompt with sliding-window KV eviction (bottom).</figcaption>
+  </figure>
+</section>
+
+<section class="part" id="wall" aria-labelledby="wall-head">
+  <div class="text">
+    <h2 id="wall-head">Why Decoding Hits a Memory Wall</h2>
+    <p>Every decode step reads the entire model's weights from GPU memory to produce one token, leaving the arithmetic units mostly idle. Scoring several tokens in one pass reads those same weights once, so pass time stays nearly flat until the batch reaches the GPU's compute ridge.</p>
+    <p class="side-note" id="w-saved-note"></p>
+    <p class="side-note">That memory wall is why the rest of the paper works. Speculative decoding in Figure 1 checks extra guesses almost for free, rounding weights in Figure 3 shrinks the bytes moved per token, and keeping the sink in Figure 5 stops long contexts from adding a second memory wall.</p>
+  </div>
+  <figure id="figure-6" class="fig">
+    <div class="row controls-row">
+      <button id="w-run" class="go" type="button">Measure This GPU</button>
+      <div class="chips" role="group" aria-label="Data source">
+        <button id="w-src-saved" class="chip" type="button" aria-pressed="true">Qwen3-0.6B (Saved)</button>
+        <button id="w-src-live" class="chip" type="button" aria-pressed="false" hidden>This GPU (Live 4096×4096)</button>
+      </div>
+    </div>
+    <p class="cost" id="w-status">0 MB download. Runs a live 67 MB WGSL matmul kernel across 1 to 64 rows on your GPU in under a second.</p>
+    <canvas id="w-plot" height="340" tabindex="0" role="img" aria-label="Pass latency in milliseconds and throughput in tokens per second as tokens per pass increase. Use Left and Right arrow keys to inspect each batch size."></canvas>
+    <dl class="readout">
+      <div><dt>pass latency</dt><dd id="w-ms"></dd></div>
+      <div><dt>tokens a second</dt><dd id="w-toks"></dd></div>
+      <div><dt>effective bandwidth</dt><dd id="w-bw"></dd></div>
+      <div><dt>speedup vs 1 token</dt><dd id="w-gain"></dd></div>
+    </dl>
+    <ol class="callouts">
+      <li><i class="k own"></i><b>602</b> pass latency in ms, left axis</li>
+      <li><i class="k guess"></i><b>604</b> throughput in tokens a second, right axis</li>
+      <li><i class="k heat"></i><b>606</b> memory-bound plateau before latency passes 1.5 times one token</li>
+    </ol>
+    <figcaption><b>Figure 6.</b> Real pass latency and throughput as tokens per pass grow, from Qwen3-0.6B on CUDA and a live zero-download WebGPU matmul kernel on your GPU. Hover the plot to inspect any batch size.</figcaption>
   </figure>
 </section>
 

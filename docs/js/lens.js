@@ -1,4 +1,4 @@
-import { $, json } from "./dom.js";
+import { $, canvas, json, onScheme, tone } from "./dom.js";
 
 const state = { trace: null, run: 0, at: [0, 0] };
 
@@ -44,6 +44,77 @@ function pick(layer, position) {
     share.textContent = `${(100 * p).toFixed(1)}%`;
     bar.style.transform = `scaleX(${p})`;
   }
+  drawTracks();
+}
+
+function drawTracks() {
+  if (!state.trace) return;
+  const run = state.trace.runs[state.run];
+  const tracks = run.tracks;
+  if (!tracks?.length) return;
+  const { ctx, width, height } = canvas($("l-chart"));
+  const pad = { l: 28, r: 8, t: 10, b: 22 };
+  const n = tracks[0].probs.length;
+  const X = (l) => pad.l + (l / Math.max(1, n - 1)) * (width - pad.l - pad.r);
+  const Y = (p) => pad.t + (1 - p) * (height - pad.t - pad.b);
+  const [ink, soft, faint, sans] = [tone("ink"), tone("soft"), tone("faint"), tone("sans")];
+
+  // Baseline and 50% / 100% grid rules.
+  ctx.strokeStyle = faint;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (const p of [0, 0.5, 1]) {
+    ctx.moveTo(pad.l, Y(p));
+    ctx.lineTo(width - pad.r, Y(p));
+  }
+  ctx.stroke();
+
+  // Vertical marker at the currently selected layer.
+  const curX = X(state.at[0]);
+  ctx.strokeStyle = soft;
+  ctx.setLineDash([3, 3]);
+  ctx.beginPath();
+  ctx.moveTo(curX, pad.t);
+  ctx.lineTo(curX, height - pad.b);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Axes labels.
+  ctx.font = `11px ${sans}`;
+  ctx.fillStyle = soft;
+  ctx.textAlign = "right";
+  ctx.fillText("1.0", pad.l - 5, Y(1) + 4);
+  ctx.fillText("0.5", pad.l - 5, Y(0.5) + 4);
+  ctx.fillText("0", pad.l - 5, Y(0) + 4);
+  ctx.textAlign = "center";
+  ctx.fillText("1", X(0), height - 5);
+  ctx.fillText(String(Math.ceil(n / 2)), X(Math.floor(n / 2)), height - 5);
+  ctx.fillText(String(n), X(n - 1), height - 5);
+
+  // Curves: solid ink for the final answer, dashed ink for the strongest rival, dotted soft for a second rival.
+  const styles = [
+    { color: ink, width: 2.2, dash: [] },
+    { color: ink, width: 1.5, dash: [5, 3] },
+    { color: soft, width: 1.3, dash: [2, 3] },
+  ];
+  tracks.forEach((track, idx) => {
+    const st = styles[idx] ?? styles[2];
+    ctx.strokeStyle = st.color;
+    ctx.lineWidth = st.width;
+    ctx.setLineDash(st.dash);
+    ctx.beginPath();
+    track.probs.forEach((p, l) => {
+      if (l === 0) ctx.moveTo(X(l), Y(p));
+      else ctx.lineTo(X(l), Y(p));
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // Dot at the selected layer.
+    ctx.fillStyle = st.color;
+    ctx.beginPath();
+    ctx.arc(curX, Y(track.probs[state.at[0]]), idx === 0 ? 3 : 2.2, 0, Math.PI * 2);
+    ctx.fill();
+  });
 }
 
 function pickRun(index) {
@@ -86,6 +157,19 @@ function pickRun(index) {
     from === run.layers.length - 1
       ? `The answer "${answer}" only reaches the top in the last layer.`
       : `The answer "${answer}" reaches the top at layer ${from + 1} and stays there through layer ${run.layers.length}.`;
+  if (run.tracks?.length) {
+    const kinds = ["solid", "dashed", "dotted"];
+    $("l-legend").replaceChildren(
+      ...run.tracks.map((track, idx) => {
+        const li = document.createElement("li");
+        li.append(
+          Object.assign(document.createElement("i"), { className: `traj-line ${kinds[idx] ?? "dotted"}` }),
+          Object.assign(document.createElement("span"), { textContent: shown(track.token) }),
+        );
+        return li;
+      }),
+    );
+  }
   pick(run.layers.length - 1, last);
 }
 
@@ -103,6 +187,9 @@ export async function initLens() {
     }),
   );
   pickRun(0);
+  new ResizeObserver(() => drawTracks()).observe($("l-chart"));
+  onScheme(() => drawTracks());
+  document.fonts.ready.then(() => drawTracks());
   $("l-grid").addEventListener("keydown", (event) => {
     const step = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[event.key];
     if (!step) return;

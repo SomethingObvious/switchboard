@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from switchboard import draft, quant, route, spell
+from switchboard import attn, draft, quant, route, spell, wall
 from switchboard.svg import Timeline
 
 DATA = Path(__file__).resolve().parent.parent / "docs" / "data"
@@ -98,12 +98,13 @@ def test_reduced_motion_shows_what_the_loop_ends_on() -> None:
     assert css.endswith("@media (prefers-reduced-motion:reduce){.kept{opacity:0.3}.eased{opacity:1}}")
 
 
-@pytest.mark.parametrize("name", ["route", "draft"])
+@pytest.mark.parametrize("name", ["route", "draft", "attn"])
 def test_saved_traces_render(name: str) -> None:
     path = DATA / f"{name}.json"
     if not path.exists():
         pytest.skip(f"{path.name} not traced yet")
-    svg = (route if name == "route" else draft).render(json.loads(path.read_text(encoding="utf-8")))
+    mod = {"route": route, "draft": draft, "attn": attn}[name]
+    svg = mod.render(json.loads(path.read_text(encoding="utf-8")))
     assert svg.startswith("<svg") and svg.endswith("</svg>")
 
 
@@ -127,7 +128,7 @@ def test_spell_puts_a_split_character_on_the_token_that_finishes_it() -> None:
 
 
 def test_saved_traces_have_no_replacement_characters() -> None:
-    for name in ["route", "draft", "quant", "lens"]:
+    for name in ["route", "draft", "quant", "lens", "attn", "wall"]:
         assert "\N{REPLACEMENT CHARACTER}" not in (DATA / f"{name}.json").read_text(encoding="utf-8")
 
 
@@ -151,6 +152,53 @@ def test_lens_trace_has_every_layer_at_every_position_likeliest_first() -> None:
             for top in layer:
                 probs = [p for _, p in top]
                 assert probs == sorted(probs, reverse=True) and sum(probs) <= 1.0001
+        assert run["tracks"]
+        for track in run["tracks"]:
+            assert len(track["probs"]) == 28
+            assert all(0.0 <= p <= 1.0 for p in track["probs"])
+
+
+@pytest.mark.parametrize(
+    ("length", "sinks", "window", "want"),
+    [
+        (10, 0, 0, list(range(10))),
+        (10, 1, 12, list(range(10))),
+        (10, 1, 4, [0, 6, 7, 8, 9]),
+        (10, 0, 4, [6, 7, 8, 9]),
+    ],
+)
+def test_keep_indices_retains_sink_and_sliding_window(length: int, sinks: int, window: int, want: list[int]) -> None:
+    assert attn.keep_indices(length, sinks, window) == want
+
+
+def test_attn_trace_rows_sum_to_one_and_sink_policy_beats_no_sink() -> None:
+    t = json.loads((DATA / "attn.json").read_text(encoding="utf-8"))
+    n = len(t["tokens"])
+    assert len(t["views"]) >= 4
+    for view in t["views"]:
+        assert len(view["weights"]) == n
+        for r, row in enumerate(view["weights"]):
+            assert len(row) == r + 1
+            assert abs(sum(row) - 1.0) < 0.03
+    by_policy = {r["policy"]: r for r in t["runs"]}
+    assert by_policy["full KV cache"]["kl"] == 0.0
+    assert by_policy["1 sink + last 20"]["kl"] < by_policy["last 20, no sink"]["kl"]
+    assert by_policy["1 sink + last 12"]["kl"] < by_policy["last 12, no sink"]["kl"]
+
+
+def test_wall_ridge_and_trace_invariants() -> None:
+    t = json.loads((DATA / "wall.json").read_text(encoding="utf-8"))
+    pts = t["points"]
+    assert len(pts) >= 6
+    assert [p["tokens"] for p in pts] == sorted(p["tokens"] for p in pts)
+    assert all(p["ms"] > 0 and p["tok_s"] > 0 and p["gb_s"] > 0 for p in pts)
+    # Throughput climbs monotonically as batch size grows out of the memory wall.
+    toks = [p["tok_s"] for p in pts]
+    assert toks == sorted(toks)
+    # 16 tokens in one pass should beat 1 token by at least 8x on the memory-bound plateau.
+    by_n = {p["tokens"]: p for p in pts}
+    assert by_n[16]["tok_s"] > 8 * by_n[1]["tok_s"]
+    assert wall.ridge_tokens(pts) > 16
 
 
 def test_the_page_quantizes_the_lm_head_as_onnxruntime_does(tmp_path: Path) -> None:

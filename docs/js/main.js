@@ -1,8 +1,10 @@
+import { initAttn } from "./attn.js";
 import { $, calm } from "./dom.js";
 import { initDraft } from "./draft.js";
 import { initLens } from "./lens.js";
 import { initQuant } from "./quant.js";
 import { initRoute } from "./route.js";
+import { initWall } from "./wall.js";
 
 // A figure's rules are ruled across the sheet the first time it comes into view. Without this script they are
 // simply there. Figure 1 is in view from the start, so the stylesheet draws its rules as the page loads.
@@ -43,7 +45,7 @@ const reader = new IntersectionObserver(
 for (const id of links.keys()) reader.observe($(id));
 
 // What comes after the opening stays unseen until every figure is laid out, which the stylesheet sees to.
-await Promise.all([initDraft(), initRoute(), initQuant(), initLens()]).finally(() =>
+await Promise.all([initDraft(), initRoute(), initQuant(), initLens(), initAttn(), initWall()]).finally(() =>
   $("draft").classList.remove("unsized"),
 );
 window.__done = true;

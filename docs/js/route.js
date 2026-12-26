@@ -2,7 +2,17 @@ import { $, calm, json, svg } from "./dom.js";
 import { LIBRARY, pieces, readable } from "./tokens.js";
 import { cached, runtime } from "./weights.js";
 
-const state = { trace: null, run: 0, current: 0, playing: true, whole: false, seen: false, cells: [], shown: [] };
+const state = {
+  trace: null,
+  run: 0,
+  current: 0,
+  playing: true,
+  whole: false,
+  seen: false,
+  locked: null,
+  cells: [],
+  shown: [],
+};
 const MONO = { class: "g-label" };
 
 function drawGrid(experts, layers) {
@@ -39,6 +49,7 @@ function drawGrid(experts, layers) {
         cell.addEventListener("pointerleave", () => {
           $("tip").style.opacity = 0;
         });
+        cell.addEventListener("click", () => toggleExpert(l, e));
         return { cell, heat, pick, ring };
       }),
     );
@@ -81,7 +92,43 @@ function setWhole(whole) {
   show(state.current);
 }
 
+function clearExpertLock() {
+  if (!state.locked) return;
+  const [l, e] = state.locked;
+  state.cells[l][e].cell.classList.remove("g-lock");
+  state.locked = null;
+  for (const chip of $("r-toks").children) chip.classList.remove("uses-expert");
+}
+
+function toggleExpert(l, e) {
+  const same = state.locked && state.locked[0] === l && state.locked[1] === e;
+  clearExpertLock();
+  if (same) {
+    show(state.current);
+    return;
+  }
+  pause();
+  state.locked = [l, e];
+  state.cells[l][e].cell.classList.add("g-lock");
+  const run = state.trace.runs[state.run];
+  const layer = run.layers[l];
+  const hits = [];
+  for (const [k, chip] of [...$("r-toks").children].entries()) {
+    const slot = layer.experts[k].indexOf(e);
+    const used = slot >= 0;
+    chip.classList.toggle("uses-expert", used);
+    if (used) hits.push(layer.weights[k][slot]);
+  }
+  $("r-cur").textContent = `L${l} · E${e}`;
+  $("r-cur").classList.remove("partial");
+  const avg = hits.length ? (hits.reduce((a, b) => a + b, 0) / hits.length).toFixed(3) : "0";
+  $("r-share").textContent = hits.length
+    ? `Picked by ${hits.length} of ${run.tokens.length} tokens in layer ${l} (mean weight ${avg}). Highlighted above; click again or hover a token to return.`
+    : `Unused by every token in this sentence at layer ${l}. Click again or hover a token to return.`;
+}
+
 function pickRun(index) {
+  clearExpertLock();
   state.run = index;
   const run = state.trace.runs[index];
   for (const [i, chip] of [...$("r-runs").children].entries()) chip.setAttribute("aria-pressed", i === index);
@@ -126,6 +173,7 @@ function pickRun(index) {
 }
 
 function show(j) {
+  clearExpertLock();
   state.current = j;
   const run = state.trace.runs[state.run];
   for (const [k, chip] of [...$("r-toks").children].entries()) chip.setAttribute("aria-current", k === j);

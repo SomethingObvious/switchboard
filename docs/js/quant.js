@@ -1,8 +1,9 @@
 import { $, calm, canvas, json, onScheme, tone } from "./dom.js";
 
-const state = { trace: null, run: 0, row: null, out: null, frame: 0 };
+const state = { trace: null, run: 0, row: null, out: null, frame: 0, hover: -1, geom: null };
 const SLIDE = 400; // milliseconds a tick takes to reach a new grid
 const FORMATS = {
+  bf16: { bits: 16, exact: true },
   int8: { bits: 8 },
   "fp8 e4m3": { bits: 8, fp8: true },
   int4: { bits: 4 },
@@ -35,8 +36,12 @@ function e4m3(x) {
  * Rounds each group of `values` the way switchboard/quant.py does. Integers spread 2^bits levels from the group's min
  * to its max, and fp8 scales the group so its biggest weight becomes 448.
  */
-export function quantize(values, { bits, fp8 }, group) {
+export function quantize(values, { bits, fp8, exact }, group) {
   const out = new Float64Array(values.length);
+  if (exact) {
+    out.set(values);
+    return { out, grids: [] };
+  }
   const grids = [];
   for (let s = 0; s < values.length; s += group) {
     const g = values.slice(s, s + group);
@@ -97,11 +102,11 @@ function draw(slide = false) {
   const { out, grids } = quantize(row, format, group);
   const peak = biggest(row);
   const home = grids.find((g) => g.start <= peak && peak < g.end);
-  const used = new Set(Array.from(out.subarray(home.start, home.end), (v) => v.toPrecision(6))).size;
+  const used = home ? new Set(Array.from(out.subarray(home.start, home.end), (v) => v.toPrecision(6))).size : 0;
   const scales = format.fp8 ? 16 : 32;
   const rms = (list) => Math.sqrt(list.reduce((sum, v) => sum + v * v, 0) / list.length);
-  $("q-bits").textContent = (format.bits + scales / group).toFixed(2);
-  $("q-used").textContent = format.fp8 ? used : `${used} of ${2 ** format.bits}`;
+  $("q-bits").textContent = format.exact ? "16.00" : (format.bits + scales / group).toFixed(2);
+  $("q-used").textContent = format.exact ? "all (bf16)" : format.fp8 ? used : `${used} of ${2 ** format.bits}`;
   $("q-err").textContent = `${(100 * (rms(row.map((v, i) => v - out[i])) / rms(row))).toFixed(1)}%`;
 
   cancelAnimationFrame(state.frame);
@@ -137,6 +142,7 @@ function paint(out, grids) {
   const [min, max] = [lo - span * 0.06, hi + span * 0.06];
   const X = (i) => pad.l + ((i + 0.5) / 128) * (width - pad.l - pad.r);
   const Y = (v) => pad.t + ((max - v) / (max - min)) * (height - pad.t - pad.b);
+  state.geom = { pad, width, start, shown, out };
   const [ink, soft, faint, lost, sans] = [tone("ink"), tone("soft"), tone("faint"), tone("lost"), tone("sans")];
 
   // 408: the grid each group rounds to, where its lines are far enough apart to see.
@@ -189,9 +195,45 @@ function paint(out, grids) {
     ctx.fillRect(X(i) - 3.5, Y(q) - 1, 7, 2);
     // 402: the weight as stored in bf16.
     ctx.beginPath();
-    ctx.arc(X(i), Y(v), 2.6, 0, 2 * Math.PI);
+    ctx.arc(X(i), Y(v), i === state.hover ? 4 : 2.6, 0, 2 * Math.PI);
     ctx.fill();
   });
+  if (state.hover >= 0 && state.hover < 128) {
+    ctx.strokeStyle = soft;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(X(state.hover), pad.t);
+    ctx.lineTo(X(state.hover), height - pad.b);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+}
+
+function onPlotMove(event) {
+  if (!state.geom) return;
+  const rect = $("q-plot").getBoundingClientRect();
+  const { pad, width, start, shown, out } = state.geom;
+  const rel = (event.clientX - rect.left - pad.l) / (width - pad.l - pad.r);
+  const i = Math.floor(rel * 128);
+  const tip = $("tip");
+  if (i < 0 || i >= 128) {
+    if (state.hover !== -1) {
+      state.hover = -1;
+      draw();
+    }
+    tip.style.opacity = 0;
+    return;
+  }
+  if (state.hover !== i) {
+    state.hover = i;
+    draw();
+  }
+  const v = shown[i];
+  const q = out[start + i];
+  const fmt = $("q-format").value;
+  tip.textContent = `weight ${start + i}: bf16 ${v.toFixed(4)} → ${fmt} ${q.toFixed(4)} (err ${Math.abs(v - q).toFixed(4)})`;
+  Object.assign(tip.style, { left: `${event.clientX + 14}px`, top: `${event.clientY + 14}px`, opacity: 1 });
 }
 
 /** What a run wrote, marked where it leaves bf16's text. */
@@ -204,11 +246,16 @@ function written(run) {
   );
 }
 
-function pickRun(index) {
+function pickRun(index, syncPlot = false) {
   state.run = index;
   const run = state.trace.runs[index];
   for (const [i, button] of document.querySelectorAll("#q-runs button").entries()) {
     button.setAttribute("aria-pressed", i === index);
+  }
+  if (syncPlot) {
+    $("q-format").value = run.bits === 16 ? "bf16" : run.fp8 ? "fp8 e4m3" : `int${run.bits}`;
+    if (run.bits !== 16) $("q-group").value = run.group ? String(run.group) : "row";
+    draw(true);
   }
   $("q-text").replaceChildren(...written(run));
   $("q-say").textContent =
@@ -231,7 +278,7 @@ export async function initQuant() {
   for (const [i, run] of runs.entries()) {
     const tr = body.insertRow();
     const button = Object.assign(document.createElement("button"), { textContent: run.format, className: "chip" });
-    button.addEventListener("click", () => pickRun(i));
+    button.addEventListener("click", () => pickRun(i, true));
     tr.insertCell().append(button);
     tr.insertCell().textContent =
       run.bits === 16 ? "16" : (run.bits + (run.fp8 ? 16 : 32) / (run.group || 1024)).toFixed(2);
@@ -248,7 +295,14 @@ export async function initQuant() {
     }),
   );
   for (const id of ["q-row", "q-format", "q-group"]) $(id).addEventListener("input", () => draw(true));
-  new ResizeObserver(() => draw()).observe($("q-plot"));
+  const plot = $("q-plot");
+  plot.addEventListener("pointermove", onPlotMove);
+  plot.addEventListener("pointerleave", () => {
+    state.hover = -1;
+    $("tip").style.opacity = 0;
+    draw();
+  });
+  new ResizeObserver(() => draw()).observe(plot);
   onScheme(() => draw());
   document.fonts.ready.then(() => draw());
   // The first time the plot is seen, its ticks leave their weights for the grid.

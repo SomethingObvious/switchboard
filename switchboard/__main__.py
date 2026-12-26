@@ -12,7 +12,7 @@ import datetime
 import json
 from pathlib import Path
 
-from . import draft, head, lens, quant, route, routes
+from . import attn, draft, head, lens, quant, route, routes, wall
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA, ASSETS = ROOT / "docs" / "data", ROOT / "assets"
@@ -48,7 +48,7 @@ def told_today(title: str, link: str, day: str, place: int) -> draft.Trace:
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="switchboard", description=__doc__)
-    parser.add_argument("banner", choices=["route", "draft", "quant", "lens", "routes", "head"])
+    parser.add_argument("banner", choices=["route", "draft", "quant", "lens", "attn", "wall", "routes", "head"])
     parser.add_argument("--trace", action="store_true", help="run the model again instead of reading the saved trace")
     parser.add_argument("--headline", type=Path, metavar="SVG", help="draw today's top Hacker News title here")
     args = parser.parse_args()
@@ -60,8 +60,8 @@ def main() -> None:
 
     if args.banner in {"routes", "head"}:
         {"routes": routes, "head": head}[args.banner].export(ROOT / "build" / args.banner)
-    elif args.banner in {"quant", "lens"}:
-        module = {"quant": quant, "lens": lens}[args.banner]
+    elif args.banner in {"quant", "lens", "wall"}:
+        module = {"quant": quant, "lens": lens, "wall": wall}[args.banner]
         (DATA / f"{args.banner}.json").write_text(json.dumps(module.trace()), encoding="utf-8")
     elif args.headline and args.banner == "draft":
         routed = args.headline.with_name("route.json")
@@ -86,7 +86,7 @@ def main() -> None:
         # The page reads this to put the headline first in Figure 2.
         args.headline.with_suffix(".json").write_text(json.dumps(r), encoding="utf-8")
     else:
-        module = {"route": route, "draft": draft}[args.banner]
+        module = {"route": route, "draft": draft, "attn": attn}[args.banner]
         data = DATA / f"{args.banner}.json"
         if args.trace:
             data.parent.mkdir(parents=True, exist_ok=True)

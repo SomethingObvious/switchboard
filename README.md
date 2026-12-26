@@ -24,18 +24,27 @@ Most of the work there went into making a pass cheaper. onnxruntime-web 1.31.1 w
 
 The LM head was the largest thing left, at 622 MB that every pass read in full. The graphs now score the vocabulary with a 4-bit copy of it and score only the 1,024 likeliest tokens again from the fp16 table. That wrote the same 1,627 tokens over the 40 headlines, and it took a pass with guesses from 11.2 ms to 8.5. The page makes the copy itself in a couple of seconds, so it adds nothing to the 1.5 GB download.
 
-The page also has two figures with no banners. Figure 3 rounds a real row of Qwen3-0.6B's weights to int8, fp8, int4, int3 or int2 in the browser, next to what the whole model writes in each format. In int4 with groups of 128 it splits from bf16 after two tokens, and in int3 it stops making sense. Figure 4 reads Qwen3-0.6B's next-token guess out of every layer. Asked for the French word for dog, its last few layers guess 犬 before settling on chien.
+The page also hosts a third banner and three more interactive figures.
+
+<a href="https://somethingobvious.github.io/switchboard/#attn"><img src="assets/attn.svg" width="100%" alt="Qwen3-0.6B causal attention weights and sliding-window KV-cache eviction with and without keeping token 0"></a>
+
+Figure 5 captures Qwen3-0.6B's real causal attention weights across all 448 heads (28 layers, 16 query heads sharing 8 KV heads), where 61.2% of all attention mass lands on token 0, and runs sliding-window KV-cache eviction over Figure 1's prompt. Dropping token 0 collapses a 12-token window to 7.98 nats of KL divergence and broken text; keeping that single token alongside the same 12-token window drops KL to 1.34 nats and keeps the answer coherent.
+
+Figures 3, 4, and 6 have no banners. Figure 3 rounds a real row of Qwen3-0.6B's weights to bf16, int8, fp8, int4, int3, or int2 in the browser, next to what the whole model writes in each format. In int4 with groups of 128 it splits from bf16 after two tokens, and in int3 it stops making sense. Figure 4 reads Qwen3-0.6B's next-token guess out of every layer and plots the probability of competing tokens across all 28 layers. Asked for the French word for dog, its late layers guess 犬 before settling on chien. Figure 6 times Qwen3-0.6B with CUDA Graphs as tokens per pass grow from 1 to 512 on an RTX 4070 laptop GPU: scoring 1 token takes 7.76 ms (129 tokens a second) and scoring 32 tokens together takes 7.73 ms (4,137 tokens a second) before the curve bends into the compute-bound regime past 128 tokens. A zero-download button runs a live 4096×4096 WGSL matmul sweep directly on your GPU so you can measure the same plateau in under a second.
 
 ## Running It
 
-The traces in `docs/data` are committed, so redrawing a banner needs only Python 3.11 or newer. Tracing again downloads the models and runs them on MPS or CPU.
+The traces in `docs/data` are committed, so redrawing a banner needs only Python 3.11 or newer. Tracing again downloads the models and runs them on CUDA, MPS, or CPU.
 
 ```sh
 uv run python -m switchboard route            # redraw from the saved trace
+uv run python -m switchboard attn             # redraw the attention-sink banner from the saved trace
 uv run --extra trace python -m switchboard draft --trace
 uv run --extra trace python -m switchboard route --headline live/route.svg
 uv run --extra trace python -m switchboard quant          # Figure 3, every weight format on CPU
 uv run --extra trace python -m switchboard lens           # Figure 4, the logit lens on CPU
+uv run --extra trace python -m switchboard attn --trace   # Figure 5, attention sinks and KV-cache eviction
+uv run --extra trace python -m switchboard wall           # Figure 6, memory-bandwidth roofline
 uv run --extra export python -m switchboard routes       # the 8-bit router model Figure 2 runs in the browser
 uv run --extra export python -m switchboard head         # the two graphs Figure 1 runs in the browser
 ```
