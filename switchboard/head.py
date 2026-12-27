@@ -262,11 +262,14 @@ def head(w: dict[str, "np.ndarray"]) -> "onnx.ModelProto":
 
     hidden = linear("states", "fc")
     x = op("Concat", [norm("embed", "midlayer.input_layernorm"), norm(hidden, "midlayer.hidden_norm")], axis=-1)
-    queries = [
-        turned(linear(x, "midlayer.self_attn.q_proj")),
-        turned(linear(x, "midlayer.self_attn.k_proj")),
-        linear(x, "midlayer.self_attn.v_proj"),
-    ]
+    qkv_parts = [w[f"midlayer.self_attn.{p}_proj.weight"] for p in ("q", "k", "v")]
+    qkv = op(
+        "MatMul",
+        [x, const("midlayer.self_attn.qkv_proj", np.ascontiguousarray(np.concatenate(qkv_parts, axis=0).T))],
+    )
+    sizes = const("qkv_sizes", np.array([part.shape[0] for part in qkv_parts], np.int64))
+    nodes.append(helper.make_node("Split", [qkv, sizes], ["q_proj", "k_proj", "v_proj"], name="qkv_split", axis=-1))
+    queries = [turned("q_proj"), turned("k_proj"), "v_proj"]
     nodes.append(
         helper.make_node(
             "GroupQueryAttention",
@@ -366,7 +369,19 @@ def chained(model: "onnx.ModelProto") -> None:
     held = {i.name for i in g.initializer}
     steps = [n for n in g.node if n.name.startswith("head/")]
     fc = next(n for n in steps if "states" in n.input)
+    attn = next(n for n in steps if n.op_type == "GroupQueryAttention")
     own = next(n for n in steps if "head/norm" in n.input).input[0]  # the head's output, before its last norm
+    split_at = steps.index(attn) + 1
+    pre, post = steps[:split_at], steps[split_at:]
+    # Clone the full M=1 step before pruning `head/` post-attention ops so `again2..` stay intact.
+    again_steps = [copy.deepcopy(n) for n in steps if n is not fc]
+    pre_outs = {o for n in pre for o in n.output}
+    cross = {x for n in post for x in n.input if x in pre_outs}
+    assert cross <= {fc.output[0], attn.output[0]}, f"post-attention head nodes read unexpected tensors: {cross}"
+    post_ids = {id(n) for n in post}
+    kept_nodes = [n for n in g.node if id(n) not in post_ids]
+    del g.node[:]
+    g.node.extend(kept_nodes)
     cache = [1, 8, "head_entries", 128]
 
     def const(name: str, value: "np.ndarray") -> str:
@@ -397,17 +412,27 @@ def chained(model: "onnx.ModelProto") -> None:
     node("Add", ["position_ids", step], "then_position_ids")
     node("Add", ["seqlens", node("Cast", [step], "then/step32", to=TensorProto.INT32)], "then_seqlens")
     node("Add", ["total", "then/step32"], "then_total")
+    # Attention already wrote all rows to the head KV cache; everything after it is per-row, so prune to the kept row.
+    pruned = {
+        attn.output[0]: node("Gather", [attn.output[0], row], "then/attended1", axis=1),
+        fc.output[0]: node("Gather", [fc.output[0], row], "then/hidden1", axis=1),
+    }
+    for n in post:
+        n.input[:] = [pruned.get(x, x) for x in n.input]
+        n.output[:] = ["head/guess1" if x == "guesses" else x for x in n.output]
+        g.node.append(n)
     # Token ids go through floats here, which hold them exactly, as WebGPU's Concat returns other memory for int64.
-    floats = node("Cast", ["guesses"], "then/guesses", to=TensorProto.FLOAT)
+    next1 = node("Cast", ["head/guess1"], "then/next1", to=TensorProto.FLOAT)
+    node("Cast", [node("Concat", [next1] * ROWS, "then/guesses_flat", axis=1)], "guesses", to=TensorProto.INT64)
     ids = [
         node("Gather", ["wants/first", row], "then/pick", axis=1),
-        node("Gather", [floats, row], "then/next1", axis=1),
+        next1,
     ]
-    hidden = where = k = v = ""
+    hidden = own
+    where = k = v = ""
     for j in range(2, ROWS):
         # The head once more, on its own output for the last row it read and the guess it just made. Its entry
         # goes one past that row's, where the next pass writes over it.
-        hidden = hidden or node("Gather", [own, row], "then/hidden2", axis=1)
         if where:
             where = node("Add", [where, at[1]], f"then/where{j}")
         else:
@@ -426,9 +451,7 @@ def chained(model: "onnx.ModelProto") -> None:
             "head_k_out": f"head_k_out{j}",
             "head_v_out": f"head_v_out{j}",
         }
-        for was in steps:
-            if was is fc:
-                continue
+        for was in again_steps:
             again = copy.deepcopy(was)
             again.name = f"again{j}/{was.name}"
             again.input[:] = [swaps.get(x) or (x if x in held or not x else f"again{j}/{x}") for x in was.input]

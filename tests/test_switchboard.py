@@ -229,3 +229,35 @@ def test_the_page_quantizes_the_lm_head_as_onnxruntime_does(tmp_path: Path) -> N
         ["node", "--input-type=module", "-e", script], cwd=tmp_path, capture_output=True, text=True, check=True
     )
     assert bytes.fromhex(got.stdout) == want
+
+
+def test_head_packs_qkv() -> None:
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+
+    from switchboard import head
+
+    rng = np.random.default_rng(0)
+    w = {
+        "fc.weight": rng.standard_normal((2048, 6144)).astype(np.float16) * 0.01,
+        "midlayer.input_layernorm.weight": np.ones(2048, np.float16),
+        "midlayer.hidden_norm.weight": np.ones(2048, np.float16),
+        "midlayer.self_attn.q_proj.weight": rng.standard_normal((2048, 4096)).astype(np.float16) * 0.01,
+        "midlayer.self_attn.k_proj.weight": rng.standard_normal((1024, 4096)).astype(np.float16) * 0.01,
+        "midlayer.self_attn.v_proj.weight": rng.standard_normal((1024, 4096)).astype(np.float16) * 0.01,
+        "midlayer.self_attn.o_proj.weight": rng.standard_normal((2048, 2048)).astype(np.float16) * 0.01,
+        "midlayer.post_attention_layernorm.weight": np.ones(2048, np.float16),
+        "midlayer.mlp.gate_proj.weight": rng.standard_normal((64, 2048)).astype(np.float16) * 0.01,
+        "midlayer.mlp.up_proj.weight": rng.standard_normal((64, 2048)).astype(np.float16) * 0.01,
+        "midlayer.mlp.down_proj.weight": rng.standard_normal((2048, 64)).astype(np.float16) * 0.01,
+        "norm.weight": np.ones(2048, np.float16),
+        "lm_head.weight": rng.standard_normal((64, 2048)).astype(np.float16) * 0.01,
+        "d2t": np.zeros(64, np.int64),
+    }
+    step = head.head(w)
+    ort.InferenceSession(step.SerializeToString(), providers=["CPUExecutionProvider"])
+    splits = [n for n in step.graph.node if n.op_type == "Split"]
+    assert len(splits) == 1 and list(splits[0].output) == ["q_proj", "k_proj", "v_proj"]
+    qkv_inits = [i for i in step.graph.initializer if i.name == "midlayer.self_attn.qkv_proj"]
+    assert len(qkv_inits) == 1 and list(qkv_inits[0].dims) == [4096, 4096]

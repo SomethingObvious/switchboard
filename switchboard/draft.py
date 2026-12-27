@@ -12,7 +12,7 @@ DRAFT, TARGET = "EAGLE-3 head", "Qwen/Qwen3-1.7B"
 HEAD = {
     "repo_id": "hoyporti/qwen3-1.7b-eagle3-switchboard",
     "filename": "model.safetensors",
-    "revision": "efcba5ef85bd4bb69b9fe0577dbd859e6e748e38",
+    "revision": "31bcfe4ac877ee3b3c9c2c2d3a7aec3847a74d9e",
 }
 PROMPT = "In three sentences, explain why the sky is blue."
 DEPTH, MOST, RUNS = 8, 160, 3

@@ -11,7 +11,7 @@ const TARGET_REVISION = "f9b9656836a4315a690d0270f885b0758923bd13";
 const WEIGHTS = `https://huggingface.co/${TARGET}/resolve/${TARGET_REVISION}/onnx/model_q4f16.onnx_data`;
 // That graph alone and with the head after it, both made for graph capture by `python -m switchboard head`.
 const HEAD =
-  "https://huggingface.co/hoyporti/qwen3-1.7b-eagle3-switchboard/resolve/9b7a764d7efa6beba50f550f9029e897b2a399ee/onnx";
+  "https://huggingface.co/hoyporti/qwen3-1.7b-eagle3-switchboard/resolve/31bcfe4ac877ee3b3c9c2c2d3a7aec3847a74d9e/onnx";
 const STOP = new Set([151643, 151645]); // Qwen3 <|endoftext|> and <|im_end|>
 // A third guess would make a pass 4 rows, which onnxruntime's 4-bit matmul takes twice as long over as 3.
 const GUESSES = 2;
