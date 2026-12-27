@@ -15,7 +15,7 @@ HEAD = {
     "revision": "31bcfe4ac877ee3b3c9c2c2d3a7aec3847a74d9e",
 }
 PROMPT = "In three sentences, explain why the sky is blue."
-DEPTH, MOST, RUNS = 8, 160, 3
+DEPTH, MOST, RUNS, PACK_ROWS = 8, 160, 3, 4
 SURE = 0.4  # the head stops guessing once its odds that every guess so far is right fall below this
 CHAR, LINE_H, MARGIN = 12.0, 46, 60  # px per 20 px mono character, px per line
 SMALL, SMALL_H = 9.0, 26  # the same for the 15 px text of the run alone
@@ -117,8 +117,8 @@ def accepted(guesses: Sequence[int], wants: Sequence[int]) -> int:
 def trace(prompt: str = PROMPT) -> Trace:
     """Writes an answer with guesses and again alone, timing every pass, and keeps the runs with the median total.
 
-    CPUs run in FP32 with packed weights, since those without native BF16 maths run it slower, and anything else in
-    BF16. Both ways use the same model, so the race is fair.
+    CPUs probe packed BF16 against FP32 and INT8 for the head, while GPUs run in BF16. Both ways use the same big
+    model, so the race is fair.
     """
     import torch
     from huggingface_hub import hf_hub_download
@@ -128,12 +128,18 @@ def trace(prompt: str = PROMPT) -> Trace:
     from . import eagle
 
     dev = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
-    dtype = torch.float32 if dev == "cpu" else torch.bfloat16
+    dtype, head_int8 = eagle.cpu_modes() if dev == "cpu" else (torch.bfloat16, False)
+    if dev == "cpu":
+        print(
+            f"CPU: {torch.backends.cpu.get_cpu_capability()}, {torch.get_num_threads()} threads, "
+            f"big={dtype}, head={'int8' if head_int8 else dtype}",
+            flush=True,
+        )
     tok = AutoTokenizer.from_pretrained(TARGET)
     big = AutoModelForCausalLM.from_pretrained(TARGET, dtype=dtype).to(dev).eval()
     if dev == "cpu":
-        eagle.pack(big, DEPTH + 1)
-    head = eagle.Head(load_file(hf_hub_download(**HEAD)), big.model.embed_tokens)
+        eagle.pack(big, PACK_ROWS)
+    head = eagle.Head(load_file(hf_hub_download(**HEAD)), big.model.embed_tokens, int8=head_int8)
     chat = tok.apply_chat_template(
         [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True, enable_thinking=False
     )

@@ -261,3 +261,37 @@ def test_head_packs_qkv() -> None:
     assert len(splits) == 1 and list(splits[0].output) == ["q_proj", "k_proj", "v_proj"]
     qkv_inits = [i for i in step.graph.initializer if i.name == "midlayer.self_attn.qkv_proj"]
     assert len(qkv_inits) == 1 and list(qkv_inits[0].dims) == [4096, 4096]
+
+
+def test_eagle_head_steps_and_keeps_cache() -> None:
+    torch = pytest.importorskip("torch")
+    from switchboard import eagle
+
+    torch.manual_seed(0)
+    d = eagle.HEADS * eagle.DIM
+    kv = eagle.KV_HEADS * eagle.DIM
+    w = {
+        "fc.weight": torch.randn(d, 3 * d) * 0.02,
+        "midlayer.input_layernorm.weight": torch.ones(d),
+        "midlayer.hidden_norm.weight": torch.ones(d),
+        "midlayer.self_attn.q_proj.weight": torch.randn(d, 2 * d) * 0.02,
+        "midlayer.self_attn.k_proj.weight": torch.randn(kv, 2 * d) * 0.02,
+        "midlayer.self_attn.v_proj.weight": torch.randn(kv, 2 * d) * 0.02,
+        "midlayer.self_attn.o_proj.weight": torch.randn(d, d) * 0.02,
+        "midlayer.post_attention_layernorm.weight": torch.ones(d),
+        "midlayer.mlp.gate_proj.weight": torch.randn(64, d) * 0.02,
+        "midlayer.mlp.up_proj.weight": torch.randn(64, d) * 0.02,
+        "midlayer.mlp.down_proj.weight": torch.randn(d, 64) * 0.02,
+        "norm.weight": torch.ones(d),
+        "lm_head.weight": torch.randn(32, d) * 0.02,
+        "d2t": torch.zeros(32, dtype=torch.long),
+    }
+    embed = torch.nn.Embedding(64, d)
+    head = eagle.Head(w, embed)
+    h, logits = head.step(torch.randn(3, 3 * d), [1, 2, 3])
+    assert h.shape == (3, d) and logits.shape == (1, 32) and head.done == 3
+    h1, l1 = head.step(h[-1:], [4])
+    assert h1.shape == (1, d) and l1.shape == (1, 32) and head.done == 4
+    head.keep(3)
+    h2, l2 = head.step(h[-1:], [4])
+    assert torch.allclose(h1, h2, atol=1e-5) and torch.allclose(l1, l2, atol=1e-5)

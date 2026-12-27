@@ -24,7 +24,11 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
-          key: granite-3.0-1b-a400m-instruct-qwen3-1.7b-eagle3-efcba5e
+          key: granite-3.0-1b-a400m-instruct-qwen3-1.7b-eagle3-31bcfe4a
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-torch-2.14.0-transformers-5.12.1
       - run: |
           pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cpu
           pip install transformers==5.12.1
