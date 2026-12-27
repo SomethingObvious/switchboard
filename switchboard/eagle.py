@@ -28,8 +28,14 @@ class Packed(torch.nn.Module):
         super().__init__()
         self.weight = torch.ops.mkldnn._reorder_linear_weight(linear.weight.detach(), rows)
         self.bias = linear.bias
+        # oneDNN routes M=1 through a slower BF16 GEMV kernel whose rounding differs from M>=2 GEMM.
+        self.pad_one = rows > 1 and linear.weight.dtype == torch.bfloat16
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.pad_one and x.ndim >= 2 and x.shape[-2] == 1 and x.numel() == x.shape[-1]:
+            x2 = torch.cat([x.reshape(1, -1), x.reshape(1, -1)], 0)
+            y = torch.ops.mkldnn._linear_pointwise(x2, self.weight, self.bias, "none", [], "")[:1]
+            return y.view(*x.shape[:-1], -1)
         return torch.ops.mkldnn._linear_pointwise(x, self.weight, self.bias, "none", [], "")
 
 

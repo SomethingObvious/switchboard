@@ -295,3 +295,10 @@ def test_eagle_head_steps_and_keeps_cache() -> None:
     head.keep(3)
     h2, l2 = head.step(h[-1:], [4])
     assert torch.allclose(h1, h2, atol=1e-5) and torch.allclose(l1, l2, atol=1e-5)
+    try:
+        lin = torch.nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
+        packed = eagle.Packed(lin, 4)
+    except RuntimeError:
+        return
+    x = torch.randn(1, 5, 256, dtype=torch.bfloat16)
+    assert torch.equal(packed(x[:, :1])[:, 0], packed(x)[:, 0])

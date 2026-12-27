@@ -136,7 +136,9 @@ def trace(prompt: str = PROMPT) -> Trace:
             flush=True,
         )
     tok = AutoTokenizer.from_pretrained(TARGET)
-    big = AutoModelForCausalLM.from_pretrained(TARGET, dtype=dtype).to(dev).eval()
+    # Eager attention avoids BF16 CPU FlashAttention tile drift between M=1 and verify passes.
+    attn = "eager" if dev == "cpu" and dtype == torch.bfloat16 else "sdpa"
+    big = AutoModelForCausalLM.from_pretrained(TARGET, dtype=dtype, attn_implementation=attn).to(dev).eval()
     if dev == "cpu":
         eagle.pack(big, PACK_ROWS)
     head = eagle.Head(load_file(hf_hub_download(**HEAD)), big.model.embed_tokens, int8=head_int8)
