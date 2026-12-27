@@ -120,8 +120,8 @@ class Head:
         floats = {k: v.to(self.dev, self.dtype) for k, v in weights.items() if v.is_floating_point()}
         self.w = {k: v for k, v in floats.items() if v.dim() == 1}  # the norms' gains
 
-        def linear(weight: torch.Tensor) -> torch.nn.Module:
-            if int8 and self.dev.type == "cpu":
+        def linear(weight: torch.Tensor, *, quant: bool = False) -> torch.nn.Module:
+            if quant and self.dev.type == "cpu":
                 return Int8(weight, 1)
             lin = torch.nn.Linear(weight.shape[1], weight.shape[0], bias=False, device="meta")
             lin.weight = torch.nn.Parameter(weight.to(self.dev, self.dtype), requires_grad=False)
@@ -141,7 +141,8 @@ class Head:
         self.o = linear(weights["midlayer.self_attn.o_proj.weight"])
         self.gate_up = linear(gate_up)
         self.down = linear(weights["midlayer.mlp.down_proj.weight"])
-        self.lm = linear(weights["lm_head.weight"])
+        # Only lm_head uses INT8: it always runs on one row, avoiding token-0 outliers across catch-up rows.
+        self.lm = linear(weights["lm_head.weight"], quant=int8)
         self.mlp_dim = int(weights["midlayer.mlp.gate_proj.weight"].shape[0])
         self.d2t = weights["d2t"].long().to(self.dev)  # head token id to the gap to the big model's id
         self.embed = embed
@@ -301,17 +302,26 @@ def guessed(
         logits, states = big.feed(prompt, states=True, keep_logits=1)
         seq = [*prompt, int(logits[-1].argmax())]
         passes: list[tuple[list[int], int, int, float]] = [([], 0, seq[-1], clock(dev) - start)]
+
+        def pick(row: torch.Tensor) -> tuple[int, float]:
+            z = row.float()
+            best, idx = z.max(0)
+            d = int(idx)
+            return d + int(head.d2t[d]), float(torch.exp(best - torch.logsumexp(z, 0)))
+
         while seq[-1] not in stop and len(seq) - len(prompt) < most:
             start, base = clock(dev), len(seq)
             # Catch the head up on the big model's real states, then let it run on its own output.
             assert states is not None
             h, logits = head.step(states, seq[head.done + 1 : base])
             real = head.done
-            guesses, odds = [head.guess(logits[-1])], logits[-1].float().softmax(-1).max().item()
-            while len(guesses) < depth and odds >= sure:
+            g, odds = pick(logits[-1])
+            guesses = [g]
+            while len(guesses) < depth and odds >= sure and guesses[-1] not in stop:
                 h, logits = head.step(h[-1:], guesses[-1:])
-                guesses.append(head.guess(logits[-1]))
-                odds *= logits[-1].float().softmax(-1).max().item()
+                g, prob = pick(logits[-1])
+                guesses.append(g)
+                odds *= prob
             head.keep(real)
             logits, states = big.feed(seq + guesses, states=True)
             assert states is not None

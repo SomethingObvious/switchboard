@@ -12,11 +12,11 @@ DRAFT, TARGET = "EAGLE-3 head", "Qwen/Qwen3-1.7B"
 HEAD = {
     "repo_id": "hoyporti/qwen3-1.7b-eagle3-switchboard",
     "filename": "model.safetensors",
-    "revision": "31bcfe4ac877ee3b3c9c2c2d3a7aec3847a74d9e",
+    "revision": "f6a8188cb8ca33b9d257e3e57adbb92afdbbab49",
 }
 PROMPT = "In three sentences, explain why the sky is blue."
 DEPTH, MOST, RUNS, PACK_ROWS = 8, 160, 3, 4
-SURE = 0.4  # the head stops guessing once its odds that every guess so far is right fall below this
+SURE = 0.12  # the head stops guessing once its odds that every guess so far is right fall below this
 CHAR, LINE_H, MARGIN = 12.0, 46, 60  # px per 20 px mono character, px per line
 SMALL, SMALL_H = 9.0, 26  # the same for the 15 px text of the run alone
 LEAD, HOLD, OUT = 1.0, 4.0, 0.5  # seconds before the banner starts writing, after it finishes, and to fade out
@@ -132,7 +132,7 @@ def trace(prompt: str = PROMPT) -> Trace:
     if dev == "cpu":
         print(
             f"CPU: {torch.backends.cpu.get_cpu_capability()}, {torch.get_num_threads()} threads, "
-            f"big={dtype}, head={'int8' if head_int8 else dtype}",
+            f"big={dtype}, head_lm={'int8' if head_int8 else dtype}",
             flush=True,
         )
     tok = AutoTokenizer.from_pretrained(TARGET)

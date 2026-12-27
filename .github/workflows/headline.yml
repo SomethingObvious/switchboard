@@ -24,7 +24,8 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
-          key: granite-3.0-1b-a400m-instruct-qwen3-1.7b-eagle3-31bcfe4a
+          key: granite-3.0-1b-a400m-instruct-qwen3-1.7b-eagle3-f6a8188c
+          restore-keys: granite-3.0-1b-a400m-instruct-qwen3-1.7b-eagle3-
       - uses: actions/cache@v4
         with:
           path: ~/.cache/pip
