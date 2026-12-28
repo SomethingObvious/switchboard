@@ -302,3 +302,18 @@ def test_eagle_head_steps_and_keeps_cache() -> None:
         return
     x = torch.randn(1, 5, 256, dtype=torch.bfloat16)
     assert torch.equal(packed(x[:, :1])[:, 0], packed(x)[:, 0])
+    # Unique trailing 3-grams copy up to limit; ambiguous ones return empty.
+    assert eagle.lookup([1, 2, 3, 4, 5, 6, 1, 2, 3], 2) == [4, 5]
+    assert eagle.lookup([1, 2, 3, 4, 5, 6, 1, 2, 3], 5) == [4, 5, 6, 1, 2]
+    assert eagle.lookup([1, 2, 3, 4, 1, 2, 3, 9, 1, 2, 3], 5) == []
+    assert eagle.lookup([1, 2, 3], 5) == []
+    # Int8 splits outlier rows so a 50x token-0 sink does not distort normal rows.
+    i8 = eagle.Int8(lin.weight.detach())
+    y = torch.randn(4, 256)
+    y[0] *= 50.0
+    out_i8 = i8(y)
+    ref = y @ lin.weight.detach().float().T
+    assert (out_i8[1:] - ref[1:]).abs().max() < 0.15
+    head_i8 = eagle.Head(w, embed, int8=True)
+    hi, li = head_i8.step(torch.randn(3, 3 * d), [1, 2, 3])
+    assert hi.shape == (3, d) and li.shape == (1, 32) and head_i8.done == 3

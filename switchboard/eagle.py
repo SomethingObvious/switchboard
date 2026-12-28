@@ -40,7 +40,7 @@ class Packed(torch.nn.Module):
 
 
 class Int8(torch.nn.Module):
-    """An INT8 oneDNN linear layer with per-row weight scales and dynamic uint8 activations."""
+    """An INT8 oneDNN linear layer with per-row weight scales and outlier-safe dynamic uint8 activations."""
 
     def __init__(self, weight: torch.Tensor, rows: int = 1) -> None:
         super().__init__()
@@ -51,17 +51,33 @@ class Int8(torch.nn.Module):
         self.scale = scale.float()
         self.wzp = torch.zeros(w.shape[0], dtype=torch.int32)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        shape = x.shape
-        x2 = x.reshape(-1, shape[-1]).float()
-        lo, hi = float(x2.amin()), float(x2.amax())
+    def _run(self, xf: torch.Tensor) -> torch.Tensor:
+        lo, hi = float(xf.amin()), float(xf.amax())
         xs = max((hi - lo) / 255.0, 1e-8)
         zp = max(0, min(255, round(-lo / xs)))
-        qx = (x2 / xs + zp).round().clamp(0, 255).to(torch.uint8)
-        y = torch.ops.onednn.qlinear_pointwise(
+        qx = (xf / xs + zp).round().clamp(0, 255).to(torch.uint8)
+        return torch.ops.onednn.qlinear_pointwise(
             qx, xs, zp, self.qw, self.scale, self.wzp, None, 1.0, 0, torch.float32, "none", [], ""
         )
-        return y.view(*shape[:-1], -1).to(x.dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        shape = x.shape
+        xf = x.detach().reshape(-1, shape[-1]).float()
+        if xf.shape[0] == 1:
+            return self._run(xf).view(*shape[:-1], -1).to(x.dtype)
+        # Token-0 sink activations can sit 50x above later rows, so quantize outlier rows on their own.
+        row_max = xf.abs().amax(-1)
+        limit = max(float(row_max.median()) * 2.5, 1e-4)
+        if float(row_max.max()) <= limit:
+            return self._run(xf).view(*shape[:-1], -1).to(x.dtype)
+        out = torch.empty((xf.shape[0], self.scale.shape[0]), dtype=torch.float32)
+        hot = row_max > limit
+        normal = (~hot).nonzero(as_tuple=True)[0]
+        if normal.numel() > 0:
+            out[normal] = self._run(xf[normal])
+        for idx in hot.nonzero(as_tuple=True)[0].tolist():
+            out[idx : idx + 1] = self._run(xf[idx : idx + 1])
+        return out.view(*shape[:-1], -1).to(x.dtype)
 
 
 def cpu_modes() -> tuple[torch.dtype, bool]:
@@ -122,7 +138,10 @@ class Head:
     """The guessing layer with its own KV cache. Its vocabulary is the big model's 32,000 most used tokens."""
 
     def __init__(self, weights: dict[str, torch.Tensor], embed: torch.nn.Embedding, *, int8: bool = False) -> None:
-        self.dtype, self.dev = embed.weight.dtype, embed.weight.device
+        self.dev = embed.weight.device
+        # Keep the head's small activations in fp32 on INT8 CPU runs to avoid bf16 casts around every linear.
+        self.dtype = torch.float32 if (int8 and self.dev.type == "cpu") else embed.weight.dtype
+        self.fc_dtype = embed.weight.dtype
         floats = {k: v.to(self.dev, self.dtype) for k, v in weights.items() if v.is_floating_point()}
         self.w = {k: v for k, v in floats.items() if v.dim() == 1}  # the norms' gains
 
@@ -130,7 +149,7 @@ class Head:
             if quant and self.dev.type == "cpu":
                 return Int8(weight, 1)
             lin = torch.nn.Linear(weight.shape[1], weight.shape[0], bias=False, device="meta")
-            lin.weight = torch.nn.Parameter(weight.to(self.dev, self.dtype), requires_grad=False)
+            lin.weight = torch.nn.Parameter(weight.to(self.dev, self.fc_dtype), requires_grad=False)
             return Packed(lin, 1) if self.dev.type == "cpu" else lin
 
         qkv = torch.cat(
@@ -142,12 +161,12 @@ class Head:
             0,
         )
         gate_up = torch.cat([weights["midlayer.mlp.gate_proj.weight"], weights["midlayer.mlp.up_proj.weight"]], 0)
+        # fc reads raw un-normalized big-model hidden states across three layers, so keep it packed in the model dtype.
         self.fc = linear(weights["fc.weight"])
-        self.qkv = linear(qkv)
-        self.o = linear(weights["midlayer.self_attn.o_proj.weight"])
-        self.gate_up = linear(gate_up)
-        self.down = linear(weights["midlayer.mlp.down_proj.weight"])
-        # Only lm_head uses INT8: it always runs on one row, avoiding token-0 outliers across catch-up rows.
+        self.qkv = linear(qkv, quant=int8)
+        self.o = linear(weights["midlayer.self_attn.o_proj.weight"], quant=int8)
+        self.gate_up = linear(gate_up, quant=int8)
+        self.down = linear(weights["midlayer.mlp.down_proj.weight"], quant=int8)
         self.lm = linear(weights["lm_head.weight"], quant=int8)
         self.mlp_dim = int(weights["midlayer.mlp.gate_proj.weight"].shape[0])
         self.d2t = weights["d2t"].long().to(self.dev)  # head token id to the gap to the big model's id
@@ -188,12 +207,15 @@ class Head:
         """Adds one entry per token. `hidden` is the big model's fused states, or the head's own output."""
         w = self.w
         if hidden.shape[-1] != HEADS * DIM:
-            hidden = self.fc(hidden.to(self.dtype))
+            hidden = self.fc(hidden.to(self.fc_dtype)).to(self.dtype)
         t, start = len(tokens), self.done
         self._grow(start + t)
         x = torch.cat(
             [
-                rms(self.embed(torch.tensor(tokens, device=self.dev)), w["midlayer.input_layernorm.weight"]),
+                rms(
+                    self.embed(torch.tensor(tokens, device=self.dev)).to(self.dtype),
+                    w["midlayer.input_layernorm.weight"],
+                ),
                 rms(hidden, w["midlayer.hidden_norm.weight"]),
             ],
             -1,
@@ -287,6 +309,20 @@ def alone(model: torch.nn.Module, prompt: list[int], n: int) -> tuple[list[int],
     return seq[len(prompt) :], times
 
 
+def lookup(seq: list[int], limit: int, min_ngram: int = 3) -> list[int]:
+    """Returns up to `limit` copied tokens when the trailing n-gram appeared earlier with one unique next token."""
+    n = len(seq)
+    for ngram in range(min(8, n - 2), min_ngram - 1, -1):
+        pat = seq[n - ngram :]
+        hits = [i for i in range(n - ngram - 1, -1, -1) if seq[i : i + ngram] == pat]
+        if hits:
+            if len({seq[i + ngram] for i in hits}) == 1:
+                i = hits[0]
+                return seq[i + ngram : min(i + ngram + limit, n - 1)]
+            return []
+    return []
+
+
 def guessed(
     model: torch.nn.Module,
     head: Head,
@@ -299,14 +335,19 @@ def guessed(
     """Each pass as (guesses, how many were kept, the big model's own token, seconds), until a stop token or `most`.
 
     The head guesses up to `depth` tokens a pass, and stops early once its own odds that every guess so far is right
-    fall below `sure`. The first pass reads the prompt and has no guesses, as the head needs the big model's states.
+    fall below `sure`. Unique trailing n-grams from the prompt skip the head and defer its catch-up to the next pass.
+    The first pass reads the prompt and has no guesses, as the head needs the big model's states.
     """
     head.keep(0)
     big, dev = Big(model, capture=True), model.device
+    # Cap copied guesses at 5 tokens so verify passes stay below the 2-core CPU compute ridge.
+    copy_cap = min(depth, 5)
     try:
         start = clock(dev)
         logits, states = big.feed(prompt, states=True, keep_logits=1)
+        assert states is not None
         seq = [*prompt, int(logits[-1].argmax())]
+        pending = [states]
         passes: list[tuple[list[int], int, int, float]] = [([], 0, seq[-1], clock(dev) - start)]
 
         def pick(row: torch.Tensor) -> tuple[int, float]:
@@ -317,18 +358,32 @@ def guessed(
 
         while seq[-1] not in stop and len(seq) - len(prompt) < most:
             start, base = clock(dev), len(seq)
-            # Catch the head up on the big model's real states, then let it run on its own output.
-            assert states is not None
-            h, logits = head.step(states, seq[head.done + 1 : base])
-            real = head.done
-            g, odds = pick(logits[-1])
-            guesses = [g]
-            while len(guesses) < depth and odds >= sure and guesses[-1] not in stop:
-                h, logits = head.step(h[-1:], guesses[-1:])
-                g, prob = pick(logits[-1])
-                guesses.append(g)
-                odds *= prob
-            head.keep(real)
+            guesses: list[int] = []
+            if copy := lookup(seq, copy_cap):
+                for tok_id in copy:
+                    guesses.append(tok_id)
+                    if tok_id in stop:
+                        break
+            else:
+                # Catch the head up on all deferred real states in one pass, then run on its own output.
+                cat = pending[0] if len(pending) == 1 else torch.cat(pending, 0)
+                pending.clear()
+                h, logits = head.step(cat, seq[head.done + 1 : base])
+                real = head.done
+                g, odds = pick(logits[-1])
+                guesses = [g]
+                while len(guesses) < depth and odds >= sure and guesses[-1] not in stop:
+                    if len(guesses) < copy_cap and (tail := lookup(seq + guesses, copy_cap - len(guesses))):
+                        for tok_id in tail:
+                            guesses.append(tok_id)
+                            if tok_id in stop or len(guesses) >= copy_cap:
+                                break
+                        break
+                    h, logits = head.step(h[-1:], guesses[-1:])
+                    g, prob = pick(logits[-1])
+                    guesses.append(g)
+                    odds *= prob
+                head.keep(real)
             logits, states = big.feed(seq + guesses, states=True)
             assert states is not None
             wants = logits[-(len(guesses) + 1) :].argmax(-1).tolist()
@@ -339,7 +394,7 @@ def guessed(
                 kept = end
             seq += [*guesses[:kept], wants[kept]]
             big.keep(base + kept)
-            states = states[: kept + 1]
+            pending.append(states[: kept + 1])
             passes.append((guesses, kept, wants[kept], clock(dev) - start))
         return passes
     finally:
